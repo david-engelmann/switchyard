@@ -10985,6 +10985,8 @@ mod tests {
                 database: "switchyard_holder".to_string(),
                 env_file: "worktrees/holder/.env.switchyard".to_string(),
                 claimed_at: "2026-11-27T00:00:00+00:00".to_string(),
+                // Mechanical consequence of SY-32: Record carries optional expires_at, None for unbounded claims.
+                expires_at: None,
             },
         );
         let prober = RecordingProber {

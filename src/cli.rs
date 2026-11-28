@@ -1938,6 +1938,14 @@ pub fn main() -> i32 {
 mod tests {
     use super::*;
 
+    fn parse(
+        args: &[OsString],
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> std::result::Result<Parsed, String> {
+        parse_with_env(args, None, out, err)
+    }
+
     #[test]
     fn a_judge_that_times_out_takes_its_descendants_with_it() {
         use std::os::unix::fs::PermissionsExt;
@@ -2029,7 +2037,8 @@ mod tests {
             stack.as_os_str().to_os_string(),
         ];
         let mut err: Vec<u8> = Vec::new();
-        let code = run(&args, &mut FailingWriter, &mut err);
+        // Mechanical consequence of SY-34: call run_with_env with None so ambient SWITCHYARD_STACK in the test runner environment cannot alter this pin.
+        let code = run_with_env(&args, None, &mut FailingWriter, &mut err);
         assert_eq!(code, 1);
         let text = String::from_utf8(err).unwrap();
         assert!(
@@ -2049,13 +2058,31 @@ mod tests {
     fn a_help_whose_output_cannot_be_written_fails_loudly() {
         let args: Vec<OsString> = vec!["--help".into()];
         let mut err: Vec<u8> = Vec::new();
-        let code = run(&args, &mut FailingWriter, &mut err);
+        // Mechanical consequence of SY-34: call run_with_env with None so ambient SWITCHYARD_STACK in the test runner environment cannot alter this pin.
+        let code = run_with_env(&args, None, &mut FailingWriter, &mut err);
         assert_eq!(code, 1);
         let text = String::from_utf8(err).unwrap();
         assert!(
             text.contains("the command's output could not be written"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_version_and_completions_whose_output_cannot_be_written_fail_loudly() {
+        for argv in [
+            vec![OsString::from("--version")],
+            vec![OsString::from("completions"), OsString::from("bash")],
+        ] {
+            let mut err: Vec<u8> = Vec::new();
+            let code = run_with_env(&argv, None, &mut FailingWriter, &mut err);
+            assert_eq!(code, 1);
+            let text = String::from_utf8(err).unwrap();
+            assert!(
+                text.contains("the command's output could not be written"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -2297,5 +2324,123 @@ mod tests {
                 .as_bytes(),
             b"/tmp/inline-tpl-\xff.env"
         );
+    }
+
+    #[test]
+    fn parse_handles_switchyard_stack_fallback_and_global_flags_before_or_after_command() {
+        let raw_env_stack = OsString::from_vec(b"/tmp/env-stack-\xff".to_vec());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        // Fallback to non-empty SWITCHYARD_STACK preserving raw bytes, with -j before subcommand.
+        let args = vec![OsString::from("-j"), OsString::from("list")];
+        let parsed = match parse_with_env(&args, Some(&raw_env_stack), &mut out, &mut err).unwrap()
+        {
+            Parsed::Run(parsed) => parsed,
+            Parsed::Exit(code) => panic!("unexpected exit {code}"),
+        };
+        assert!(parsed.json);
+        assert_eq!(parsed.stack.as_os_str(), raw_env_stack.as_os_str());
+
+        // Explicit --stack before subcommand overrides SWITCHYARD_STACK.
+        let override_args = vec![
+            OsString::from("--stack"),
+            OsString::from("/tmp/explicit"),
+            OsString::from("status"),
+            OsString::from("alpha"),
+            OsString::from("--json"),
+        ];
+        let parsed_override =
+            match parse_with_env(&override_args, Some(&raw_env_stack), &mut out, &mut err).unwrap()
+            {
+                Parsed::Run(parsed) => parsed,
+                Parsed::Exit(code) => panic!("unexpected exit {code}"),
+            };
+        assert!(parsed_override.json);
+        assert_eq!(parsed_override.stack, PathBuf::from("/tmp/explicit"));
+        assert_eq!(parsed_override.agent.as_deref(), Some("alpha"));
+
+        // Empty SWITCHYARD_STACK without --stack refuses as missing --stack.
+        let empty_env = OsString::from("");
+        let missing_err = match parse_with_env(
+            &[OsString::from("list")],
+            Some(&empty_env),
+            &mut out,
+            &mut err,
+        ) {
+            Err(msg) => msg,
+            Ok(_) => panic!("empty SWITCHYARD_STACK must refuse"),
+        };
+        assert!(missing_err.contains("--stack"), "{missing_err}");
+    }
+
+    #[test]
+    fn parse_validates_ttl_block_poll_ms_version_and_completions_combinations() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let env_stack = OsString::from("/tmp/stack");
+
+        // -V / --version alone exits 0 and prints version.
+        assert!(matches!(
+            parse_with_env(&[OsString::from("-V")], None, &mut out, &mut err).unwrap(),
+            Parsed::Exit(0)
+        ));
+        assert_eq!(
+            String::from_utf8(out.clone()).unwrap(),
+            format!("switchyard {}\n", env!("CARGO_PKG_VERSION"))
+        );
+
+        // Invalid combinations with -V / --json / --help / completions.
+        for bad in [
+            vec!["-V", "--json"],
+            vec!["--json", "--help"],
+            vec!["list", "--help", "--json"],
+            vec!["completions"],
+            vec!["completions", "powershell"],
+            vec!["completions", "bash", "extra"],
+            vec!["completions", "bash", "--json"],
+            vec!["--json", "completions", "zsh"],
+            vec!["--stack", "/tmp/s", "completions", "fish"],
+            vec!["claim", "alpha", "--block"],
+            vec!["claim", "alpha", "--wait", "--poll-ms", "200"],
+            vec!["claim", "alpha", "--wait", "--block", "--poll-ms", "49"],
+            vec!["claim", "alpha", "--wait", "--block", "--poll-ms", "5001"],
+            vec!["claim", "alpha", "--wait", "--block", "--poll-ms", "abc"],
+            vec!["claim", "alpha", "--ttl", "0"],
+            vec!["claim", "alpha", "--ttl", "-5"],
+            vec!["claim", "alpha", "--ttl", "31536001"],
+            vec!["claim", "alpha", "--ttl", "abc"],
+            vec!["renew", "alpha"],
+            vec!["renew", "--ttl", "60"],
+        ] {
+            let argv: Vec<OsString> = bad.iter().map(OsString::from).collect();
+            assert!(
+                parse_with_env(&argv, Some(&env_stack), &mut out, &mut err).is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
+
+        // `--judge-arg -j` accepts `-j` as the judge argument value without enabling `--json`.
+        let judge_j_argv: Vec<OsString> = [
+            "claim",
+            "alpha",
+            "--stack",
+            "/tmp/s",
+            "--wait",
+            "--judge-command",
+            "/bin/echo",
+            "--judge-arg",
+            "-j",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let parsed_judge_j = match parse_with_env(&judge_j_argv, None, &mut out, &mut err).unwrap()
+        {
+            Parsed::Run(parsed) => parsed,
+            Parsed::Exit(code) => panic!("unexpected exit {code}"),
+        };
+        assert!(!parsed_judge_j.json);
+        assert_eq!(parsed_judge_j.judge_args, vec![OsString::from("-j")]);
     }
 }
