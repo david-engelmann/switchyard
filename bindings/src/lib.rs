@@ -13,16 +13,18 @@
 //! validation failure from a plain refusal from a corrupt registry
 //! the way a shell caller tells them apart by exit code.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use pyo3::create_exception;
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList};
 
 use switchyard_core::{
-    ClaimOptions, ClaimOutcome, DoctorReport, Error, InitOptions, Record, ReleaseOptions,
-    ReleaseOutcome, Wait,
+    format_furnishing_failure, AgentStatus, ClaimCallOptions, ClaimOutcome, DoctorOptions,
+    DoctorReport, Error, InitOptions, PollWaitStep, Record, ReleaseOptions, ReleaseOutcome,
+    ReleaseReport, RenewReport, Wait, DEFAULT_POLL_MS,
 };
 
 create_exception!(switchyard, SwitchyardError, pyo3::exceptions::PyException);
@@ -31,8 +33,6 @@ create_exception!(switchyard, NotInitialisedError, SwitchyardError);
 create_exception!(switchyard, CorruptRegistryError, SwitchyardError);
 create_exception!(switchyard, InvalidNameError, SwitchyardError);
 
-/// Translate a library refusal into the Python exception of its
-/// exit class, carrying the message the command line prints.
 fn to_py_error(error: Error) -> PyErr {
     let message = error.message().to_string();
     match error {
@@ -43,8 +43,6 @@ fn to_py_error(error: Error) -> PyErr {
     }
 }
 
-/// Translate one recorded claim into a plain dictionary carrying
-/// every field the registry record carries.
 fn record_dict(py: Python<'_>, record: &Record) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("agent", &record.agent)?;
@@ -55,11 +53,12 @@ fn record_dict(py: Python<'_>, record: &Record) -> PyResult<Py<PyDict>> {
     dict.set_item("database", &record.database)?;
     dict.set_item("env_file", &record.env_file)?;
     dict.set_item("claimed_at", &record.claimed_at)?;
+    if let Some(expires_at) = &record.expires_at {
+        dict.set_item("expires_at", expires_at)?;
+    }
     Ok(dict.unbind())
 }
 
-/// Translate one recorded wait into a plain dictionary carrying
-/// every field the wait record of obligation SY-18 carries.
 fn wait_dict(py: Python<'_>, wait: &Wait) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("agent", &wait.agent)?;
@@ -73,10 +72,6 @@ fn wait_dict(py: Python<'_>, wait: &Wait) -> PyResult<Py<PyDict>> {
     Ok(dict.unbind())
 }
 
-/// Translate the outcome of a waiting claim into the dictionary
-/// of the record it produced, the claim record where it
-/// allocated and the wait record where it waited, under
-/// obligation SY-24.
 fn outcome_dict(py: Python<'_>, outcome: &ClaimOutcome) -> PyResult<Py<PyDict>> {
     match outcome {
         ClaimOutcome::Claim(record) => record_dict(py, record),
@@ -84,16 +79,6 @@ fn outcome_dict(py: Python<'_>, outcome: &ClaimOutcome) -> PyResult<Py<PyDict>> 
     }
 }
 
-/// Map the failure of an integer extraction to the refusal the
-/// binding owes where the failure is the value's width.
-///
-/// Pyo3 raises a bare OverflowError for a Python integer outside
-/// the width the argument must fit, and that error is not a
-/// SwitchyardError and carries no refusal text, so left unmapped
-/// it escapes the promise this file's header makes. Where the
-/// failure is the width, the refusal names the argument and the
-/// width it must fit. Every other extraction failure passes
-/// through as it stands.
 fn extraction_refusal(error: PyErr, py: Python<'_>, name: &str, width: u32) -> PyErr {
     if error.is_instance_of::<PyOverflowError>(py) {
         RefusalError::new_err(format!("{name} must fit in a {width}-bit integer"))
@@ -102,16 +87,6 @@ fn extraction_refusal(error: PyErr, py: Python<'_>, name: &str, width: u32) -> P
     }
 }
 
-/// Resolve the wait bound of a waiting claim.
-///
-/// A boolean is refused outright with a TypeError naming the
-/// argument, the way a pool argument is refused, and a bound
-/// named without the wait option is refused the way the command
-/// line refuses it, because a bound is meaningful only beside a
-/// claim that waits. The bound itself stands unset by default,
-/// and its positivity is the library's refusal to make. A bound
-/// too wide for the count of seconds it names is refused by name
-/// through the extraction mapping above.
 fn wait_bound(wait: bool, wait_for: Option<&Bound<'_, PyAny>>) -> PyResult<Option<i64>> {
     match wait_for {
         None => Ok(None),
@@ -130,17 +105,74 @@ fn wait_bound(wait: bool, wait_for: Option<&Bound<'_, PyAny>>) -> PyResult<Optio
     }
 }
 
-/// Resolve one pool argument of init.
-///
-/// An argument the caller leaves out resolves to the default the
-/// library records for it, read from the library constant at call
-/// time, so the library stays the single source of truth for its
-/// own defaults. A boolean is refused outright with a TypeError
-/// naming the argument, because Python spells True and False as
-/// the integers 1 and 0 and a pool argument is never meant as a
-/// truth value. An integer too wide for the argument is refused
-/// by name through the extraction mapping, naming the argument
-/// and the width it must fit.
+fn optional_ttl_argument(ttl: Option<&Bound<'_, PyAny>>) -> PyResult<Option<i64>> {
+    match ttl {
+        None => Ok(None),
+        Some(value) if value.is_instance_of::<PyBool>() => Err(PyTypeError::new_err(
+            "ttl must be an integer, not a boolean",
+        )),
+        Some(value) if !value.is_instance_of::<PyInt>() => {
+            Err(PyTypeError::new_err("ttl must be an integer"))
+        }
+        Some(value) => {
+            let seconds = value
+                .extract::<i64>()
+                .map_err(|error| extraction_refusal(error, value.py(), "ttl", 64))?;
+            switchyard_core::validate_required_ttl(seconds).map_err(to_py_error)?;
+            Ok(Some(seconds))
+        }
+    }
+}
+
+fn required_ttl_argument(value: &Bound<'_, PyAny>) -> PyResult<i64> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "ttl must be an integer, not a boolean",
+        ));
+    }
+    if !value.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err("ttl must be an integer"));
+    }
+    let seconds = value
+        .extract::<i64>()
+        .map_err(|error| extraction_refusal(error, value.py(), "ttl", 64))?;
+    switchyard_core::validate_required_ttl(seconds).map_err(to_py_error)?;
+    Ok(seconds)
+}
+
+fn poll_ms_argument(wait: bool, block: bool, poll_ms: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
+    if block && !wait {
+        return Err(RefusalError::new_err("block stands only beside wait"));
+    }
+    match poll_ms {
+        None => Ok(DEFAULT_POLL_MS),
+        Some(value) if value.is_instance_of::<PyBool>() => Err(PyTypeError::new_err(
+            "poll_ms must be an integer, not a boolean",
+        )),
+        Some(value) if !value.is_instance_of::<PyInt>() => {
+            Err(PyTypeError::new_err("poll_ms must be an integer"))
+        }
+        Some(value) => {
+            if !block {
+                return Err(RefusalError::new_err("poll_ms stands only beside block"));
+            }
+            let raw = value
+                .extract::<i64>()
+                .map_err(|error| extraction_refusal(error, value.py(), "poll_ms", 64))?;
+            if raw <= 0 {
+                return Err(to_py_error(switchyard_core::Error::Plain(format!(
+                    "poll_ms must be between {} and {} milliseconds, not {raw}",
+                    switchyard_core::MIN_POLL_MS,
+                    switchyard_core::MAX_POLL_MS
+                ))));
+            }
+            let ms = raw as u64;
+            switchyard_core::validate_poll_ms(ms).map_err(to_py_error)?;
+            Ok(ms)
+        }
+    }
+}
+
 fn pool_argument(value: Option<&Bound<'_, PyAny>>, name: &str, default: i64) -> PyResult<i128> {
     match value {
         None => Ok(i128::from(default)),
@@ -163,6 +195,65 @@ fn bool_argument(py: Python<'_>, value: &Py<PyAny>, name: &str) -> PyResult<bool
         return Err(PyTypeError::new_err(format!("{name} must be a boolean")));
     }
     bound.extract::<bool>()
+}
+
+fn check_python_interrupt(
+    py: Python<'_>,
+    stack: &Path,
+    agent: &str,
+) -> Option<PyResult<Py<PyDict>>> {
+    match py.check_signals() {
+        Ok(()) => None,
+        Err(py_err) => Some(
+            match py.detach(|| switchyard_core::poll_wait_step(stack, agent, true)) {
+                Ok((PollWaitStep::Claimed(record), _)) => record_dict(py, &record),
+                Ok(_) => Err(py_err),
+                Err(cleanup_err) => {
+                    let err = to_py_error(cleanup_err);
+                    err.set_cause(py, Some(py_err));
+                    Err(err)
+                }
+            },
+        ),
+    }
+}
+
+fn finish_waiting_claim(
+    py: Python<'_>,
+    stack: &Path,
+    agent: &str,
+    outcome: ClaimOutcome,
+    block: bool,
+    poll_ms: u64,
+) -> PyResult<Py<PyDict>> {
+    if !block {
+        return outcome_dict(py, &outcome);
+    }
+    if let ClaimOutcome::Claim(record) = outcome {
+        return record_dict(py, &record);
+    }
+    loop {
+        if let Some(settled) = check_python_interrupt(py, stack, agent) {
+            return settled;
+        }
+        py.detach(|| std::thread::sleep(Duration::from_millis(poll_ms)));
+        if let Some(settled) = check_python_interrupt(py, stack, agent) {
+            return settled;
+        }
+        let (step, _) = py
+            .detach(|| switchyard_core::poll_wait_step(stack, agent, false))
+            .map_err(to_py_error)?;
+        match step {
+            PollWaitStep::Claimed(record) => return record_dict(py, &record),
+            PollWaitStep::StillWaiting => continue,
+            PollWaitStep::Gone => {
+                return Err(RefusalError::new_err(format!(
+                    "waiting claim for {agent} is no longer queued, its wait bound expired or it was cancelled"
+                )));
+            }
+            PollWaitStep::Cancelled(_) => unreachable!("non-interrupted poll never cancels"),
+        }
+    }
 }
 
 /// Create a stack at the given path and return its port pool.
@@ -243,13 +334,15 @@ fn init(
 /// for one agent in the stack at the given path. With the wait
 /// option standing, the claim waits exactly as a command line
 /// claim with --wait waits and returns the wait record where it
-/// waited, and the transport callable is consulted for the
-/// scoring question only where the claim waits. A transport
-/// supplied beside a claim that does not wait is refused by
-/// name, mirroring the command line's refusal of a judge command
-/// beside a claim that neither describes nor waits. The optional
-/// arguments stand keyword-only, as in every claim function of
-/// this binding, so no caller can place one in another's slot.
+/// waited (or blocks until settled when `block` is True), and the
+/// transport callable is consulted for the scoring question only
+/// where the claim waits. A transport supplied beside a claim
+/// that does not wait is refused by name, mirroring the command
+/// line's refusal of a judge command beside a claim that neither
+/// describes nor waits. The optional arguments stand keyword-only,
+/// as in every claim function of this binding, so no caller can
+/// place one in another's slot.
+#[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(
     signature = (
@@ -259,9 +352,12 @@ fn init(
         wait = false,
         wait_for = None,
         transport = None,
-        probe_ports = default_false()
+        probe_ports = default_false(),
+        ttl = None,
+        block = default_false(),
+        poll_ms = None
     ),
-    text_signature = "(stack, agent, *, wait=False, wait_for=None, transport=None, probe_ports=False)"
+    text_signature = "(stack, agent, *, wait=False, wait_for=None, transport=None, probe_ports=False, ttl=None, block=False, poll_ms=None)"
 )]
 fn claim(
     py: Python<'_>,
@@ -271,23 +367,30 @@ fn claim(
     wait_for: Option<Bound<'_, PyAny>>,
     transport: Option<Py<PyAny>>,
     probe_ports: Py<PyAny>,
+    ttl: Option<Bound<'_, PyAny>>,
+    block: Py<PyAny>,
+    poll_ms: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
     let probe_ports = bool_argument(py, &probe_ports, "probe_ports")?;
+    let block = bool_argument(py, &block, "block")?;
     let bound = wait_bound(wait, wait_for.as_ref())?;
+    let ttl = optional_ttl_argument(ttl.as_ref())?;
+    let poll_ms = poll_ms_argument(wait, block, poll_ms.as_ref())?;
     if !wait && transport.is_some() {
         return Err(RefusalError::new_err("transport stands only beside wait"));
     }
-    let options = ClaimOptions { probe_ports };
+    let options = ClaimCallOptions { probe_ports, ttl };
     if !wait {
-        let record = py
-            .detach(|| switchyard_core::claim_with_options(&stack, agent, options))
+        let (record, _) = py
+            .detach(|| switchyard_core::claim_with_call_options(&stack, agent, options))
             .map_err(to_py_error)?;
         return record_dict(py, &record);
     }
+    let stack = switchyard_core::resolve_path(&stack);
     let transport = wrapped_transport(transport);
-    let outcome = py
+    let (outcome, _) = py
         .detach(|| {
-            switchyard_core::claim_waiting_with_options(
+            switchyard_core::claim_waiting_with_call_options(
                 &stack,
                 agent,
                 bound,
@@ -296,7 +399,7 @@ fn claim(
             )
         })
         .map_err(to_py_error)?;
-    outcome_dict(py, &outcome)
+    finish_waiting_claim(py, &stack, agent, outcome, block, poll_ms)
 }
 
 /// Allocate a claim under a named declared profile, with no
@@ -304,9 +407,10 @@ fn claim(
 /// the draw of the profile. An unknown profile name is refused
 /// with the message the command line prints for it. With the wait
 /// option standing, the claim waits exactly as a command line
-/// claim with --wait waits. A transport supplied beside a claim
-/// that does not wait is refused by name, as in claim. The
-/// optional arguments stand keyword-only, as in claim.
+/// claim with --wait waits (or blocks until settled when `block`
+/// is True). A transport supplied beside a claim that does not
+/// wait is refused by name, as in claim. The optional arguments
+/// stand keyword-only, as in claim.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(
@@ -318,9 +422,12 @@ fn claim(
         wait = false,
         wait_for = None,
         transport = None,
-        probe_ports = default_false()
+        probe_ports = default_false(),
+        ttl = None,
+        block = default_false(),
+        poll_ms = None
     ),
-    text_signature = "(stack, agent, profile, *, wait=False, wait_for=None, transport=None, probe_ports=False)"
+    text_signature = "(stack, agent, profile, *, wait=False, wait_for=None, transport=None, probe_ports=False, ttl=None, block=False, poll_ms=None)"
 )]
 fn claim_profile(
     py: Python<'_>,
@@ -331,24 +438,33 @@ fn claim_profile(
     wait_for: Option<Bound<'_, PyAny>>,
     transport: Option<Py<PyAny>>,
     probe_ports: Py<PyAny>,
+    ttl: Option<Bound<'_, PyAny>>,
+    block: Py<PyAny>,
+    poll_ms: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
     let probe_ports = bool_argument(py, &probe_ports, "probe_ports")?;
+    let block = bool_argument(py, &block, "block")?;
     let bound = wait_bound(wait, wait_for.as_ref())?;
+    let ttl = optional_ttl_argument(ttl.as_ref())?;
+    let poll_ms = poll_ms_argument(wait, block, poll_ms.as_ref())?;
     if !wait && transport.is_some() {
         return Err(RefusalError::new_err("transport stands only beside wait"));
     }
     let profile = switchyard_core::profile_named(profile).map_err(to_py_error)?;
-    let options = ClaimOptions { probe_ports };
+    let options = ClaimCallOptions { probe_ports, ttl };
     if !wait {
-        let record = py
-            .detach(|| switchyard_core::claim_profile_with_options(&stack, agent, profile, options))
+        let (record, _) = py
+            .detach(|| {
+                switchyard_core::claim_profile_with_call_options(&stack, agent, profile, options)
+            })
             .map_err(to_py_error)?;
         return record_dict(py, &record);
     }
+    let stack = switchyard_core::resolve_path(&stack);
     let transport = wrapped_transport(transport);
-    let outcome = py
+    let (outcome, _) = py
         .detach(|| {
-            switchyard_core::claim_profile_waiting_with_options(
+            switchyard_core::claim_profile_waiting_with_call_options(
                 &stack,
                 agent,
                 profile,
@@ -358,18 +474,9 @@ fn claim_profile(
             )
         })
         .map_err(to_py_error)?;
-    outcome_dict(py, &outcome)
+    finish_waiting_claim(py, &stack, agent, outcome, block, poll_ms)
 }
 
-/// The binding side of the transport seam, a Python callable
-/// standing behind the library trait.
-///
-/// The callable receives the exact request document and answers
-/// with the reply body as text. A callable that raises, and a
-/// callable that returns a value that is not text, each surface
-/// as a transport failure of theirs, so the claim lands on its
-/// declared default under the transport class and the routing log
-/// records the landing.
 struct CallableTransport {
     callable: Py<PyAny>,
 }
@@ -388,15 +495,10 @@ impl switchyard_core::JudgeTransport for CallableTransport {
     }
 }
 
-/// Build the transport that stands behind the library seam from
-/// the callable a claim function was handed, the one wrapping
-/// every claim function in this binding uses.
 fn wrapped_transport(transport: Option<Py<PyAny>>) -> Option<CallableTransport> {
     transport.map(|callable| CallableTransport { callable })
 }
 
-/// Lend a built transport to a library call as the trait object,
-/// the one lending every claim function in this binding uses.
 fn lent_transport(
     transport: &Option<CallableTransport>,
 ) -> Option<&dyn switchyard_core::JudgeTransport> {
@@ -412,10 +514,10 @@ fn lent_transport(
 /// under the no transport class exactly as a routed claim from the
 /// command line with no judge command does. With the wait option
 /// standing, the claim waits exactly as a command line claim with
-/// --wait waits, and the same callable answers the scoring
-/// question beside the routing question. The optional arguments
-/// stand keyword-only, as in every claim function of this
-/// binding, transport included, though it keeps its fifth place.
+/// --wait waits (or blocks until settled when `block` is True),
+/// and the same callable answers the scoring question beside the
+/// routing question. The optional arguments stand keyword-only,
+/// as in every claim function of this binding.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(
@@ -428,9 +530,12 @@ fn lent_transport(
         transport = None,
         wait = false,
         wait_for = None,
-        probe_ports = default_false()
+        probe_ports = default_false(),
+        ttl = None,
+        block = default_false(),
+        poll_ms = None
     ),
-    text_signature = "(stack, agent, description, default_profile, *, transport=None, wait=False, wait_for=None, probe_ports=False)"
+    text_signature = "(stack, agent, description, default_profile, *, transport=None, wait=False, wait_for=None, probe_ports=False, ttl=None, block=False, poll_ms=None)"
 )]
 fn claim_routed(
     py: Python<'_>,
@@ -442,16 +547,23 @@ fn claim_routed(
     wait: bool,
     wait_for: Option<Bound<'_, PyAny>>,
     probe_ports: Py<PyAny>,
+    ttl: Option<Bound<'_, PyAny>>,
+    block: Py<PyAny>,
+    poll_ms: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
     let probe_ports = bool_argument(py, &probe_ports, "probe_ports")?;
+    let block = bool_argument(py, &block, "block")?;
     let bound = wait_bound(wait, wait_for.as_ref())?;
+    let ttl = optional_ttl_argument(ttl.as_ref())?;
+    let poll_ms = poll_ms_argument(wait, block, poll_ms.as_ref())?;
     let default = switchyard_core::profile_named(default_profile).map_err(to_py_error)?;
-    let options = ClaimOptions { probe_ports };
+    let options = ClaimCallOptions { probe_ports, ttl };
     let transport = wrapped_transport(transport);
     if wait {
-        let outcome = py
+        let stack = switchyard_core::resolve_path(&stack);
+        let (outcome, _) = py
             .detach(|| {
-                switchyard_core::claim_routed_waiting_with_options(
+                switchyard_core::claim_routed_waiting_with_call_options(
                     &stack,
                     agent,
                     description,
@@ -462,11 +574,11 @@ fn claim_routed(
                 )
             })
             .map_err(to_py_error)?;
-        return outcome_dict(py, &outcome);
+        return finish_waiting_claim(py, &stack, agent, outcome, block, poll_ms);
     }
-    let record = py
+    let (record, _) = py
         .detach(|| {
-            switchyard_core::claim_routed_with_options(
+            switchyard_core::claim_routed_with_call_options(
                 &stack,
                 agent,
                 description,
@@ -477,6 +589,29 @@ fn claim_routed(
         })
         .map_err(to_py_error)?;
     record_dict(py, &record)
+}
+
+/// Renew or set the lease ttl in seconds on a standing claim,
+/// sweeping expired claims and waits first, under obligation SY-32.
+#[pyfunction]
+#[pyo3(
+    signature = (stack, agent, *, ttl),
+    text_signature = "(stack, agent, *, ttl)"
+)]
+fn renew(
+    py: Python<'_>,
+    stack: PathBuf,
+    agent: &str,
+    ttl: Bound<'_, PyAny>,
+) -> PyResult<Py<PyDict>> {
+    let seconds = required_ttl_argument(&ttl)?;
+    let report: RenewReport = py
+        .detach(|| switchyard_core::renew_claim(&stack, agent, seconds))
+        .map_err(to_py_error)?;
+    let dict = PyDict::new(py);
+    dict.set_item("agent", &report.agent)?;
+    dict.set_item("expires_at", &report.expires_at)?;
+    Ok(dict.unbind())
 }
 
 /// Return every resource the agent holds in the stack at the
@@ -504,6 +639,75 @@ fn release(
     }
 }
 
+/// Release an agent with optional `keep_branch` and `safe` flags
+/// and return the full release report dictionary including
+/// `outcome`, `kept_branch`, `record`, `wait`, and formatted
+/// `furnishing_failures`, under obligations SY-25, SY-28, and SY-34.
+#[pyfunction]
+#[pyo3(
+    signature = (stack, agent, *, keep_branch = false, safe = false),
+    text_signature = "(stack, agent, *, keep_branch=False, safe=False)"
+)]
+fn release_with_report(
+    py: Python<'_>,
+    stack: PathBuf,
+    agent: &str,
+    keep_branch: bool,
+    safe: bool,
+) -> PyResult<Py<PyDict>> {
+    let options = ReleaseOptions { keep_branch, safe };
+    let report: ReleaseReport = py
+        .detach(|| switchyard_core::release_report_with_options(&stack, agent, options))
+        .map_err(to_py_error)?;
+    let failures: Vec<String> = report
+        .furnishing_failures
+        .iter()
+        .map(format_furnishing_failure)
+        .collect();
+    let dict = PyDict::new(py);
+    match &report.outcome {
+        ReleaseOutcome::Claim(record) => {
+            dict.set_item("outcome", "released")?;
+            dict.set_item("agent", &record.agent)?;
+            dict.set_item("kept_branch", report.branch_kept)?;
+            dict.set_item("record", record_dict(py, record)?)?;
+            dict.set_item("wait", py.None())?;
+        }
+        ReleaseOutcome::Wait(wait) => {
+            dict.set_item("outcome", "cancelled")?;
+            dict.set_item("agent", &wait.agent)?;
+            dict.set_item("kept_branch", false)?;
+            dict.set_item("record", py.None())?;
+            dict.set_item("wait", wait_dict(py, wait)?)?;
+        }
+    }
+    dict.set_item("furnishing_failures", failures)?;
+    Ok(dict.unbind())
+}
+
+/// Inspect one agent's claimed, waiting, or absent state read-only
+/// without sweeping expired claims or waits, under obligation SY-34.
+#[pyfunction]
+fn status(py: Python<'_>, stack: PathBuf, agent: &str) -> PyResult<Py<PyDict>> {
+    let info: AgentStatus = py
+        .detach(|| switchyard_core::agent_status(&stack, agent))
+        .map_err(to_py_error)?;
+    let dict = PyDict::new(py);
+    dict.set_item("agent", &info.agent)?;
+    dict.set_item("status", info.status.as_str())?;
+    match &info.record {
+        Some(record) => dict.set_item("record", record_dict(py, record)?)?,
+        None => dict.set_item("record", py.None())?,
+    }
+    match &info.wait {
+        Some(wait) => dict.set_item("wait", wait_dict(py, wait)?)?,
+        None => dict.set_item("wait", py.None())?,
+    }
+    dict.set_item("dirty", info.dirty)?;
+    dict.set_item("ahead_commits", info.ahead_commits)?;
+    Ok(dict.unbind())
+}
+
 fn doctor_dict(py: Python<'_>, report: &DoctorReport) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("ok", report.ok)?;
@@ -519,19 +723,33 @@ fn doctor_dict(py: Python<'_>, report: &DoctorReport) -> PyResult<Py<PyDict>> {
     }
     dict.set_item("issues", issues)?;
     dict.set_item("kept_branches", &report.kept_branches)?;
+    dict.set_item("quarantined_worktrees", &report.quarantined_worktrees)?;
+    dict.set_item("pruned_expired", &report.pruned_expired)?;
     Ok(dict.unbind())
 }
 
-/// Audit stack health under `switchyard.lock` and optionally
-/// repair clean orphan residue when `fix` is True, under
-/// obligation SY-29.
+/// Audit stack health under `switchyard.lock`, optionally repairing
+/// clean orphan residue when `fix` is True and optionally pruning
+/// quarantined `<stack>/expired` entries when `prune_expired` is
+/// True, under obligations SY-29 and SY-32.
 #[pyfunction]
-#[pyo3(signature = (stack, *, fix = false))]
-fn doctor(py: Python<'_>, stack: PathBuf, fix: bool) -> PyResult<Py<PyDict>> {
-    let report = py
-        .detach(|| switchyard_core::doctor(&stack, fix))
+#[pyo3(
+    signature = (stack, *, fix = false, prune_expired = default_false()),
+    text_signature = "(stack, *, fix=False, prune_expired=False)"
+)]
+fn doctor(
+    py: Python<'_>,
+    stack: PathBuf,
+    fix: bool,
+    prune_expired: Py<PyAny>,
+) -> PyResult<Py<PyDict>> {
+    let prune_expired = bool_argument(py, &prune_expired, "prune_expired")?;
+    let outcome = py
+        .detach(|| {
+            switchyard_core::doctor_with_options(&stack, DoctorOptions { fix, prune_expired })
+        })
         .map_err(to_py_error)?;
-    doctor_dict(py, &report)
+    doctor_dict(py, &outcome.report)
 }
 
 /// List the recorded claims of the stack at the given path,
@@ -575,7 +793,10 @@ fn _switchyard(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(claim, m)?)?;
     m.add_function(wrap_pyfunction!(claim_profile, m)?)?;
     m.add_function(wrap_pyfunction!(claim_routed, m)?)?;
+    m.add_function(wrap_pyfunction!(renew, m)?)?;
     m.add_function(wrap_pyfunction!(release, m)?)?;
+    m.add_function(wrap_pyfunction!(release_with_report, m)?)?;
+    m.add_function(wrap_pyfunction!(status, m)?)?;
     m.add_function(wrap_pyfunction!(doctor, m)?)?;
     m.add_function(wrap_pyfunction!(list_claims, m)?)?;
     m.add_function(wrap_pyfunction!(queue, m)?)?;
