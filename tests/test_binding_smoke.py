@@ -593,12 +593,18 @@ def test_safe_release_keep_branch_and_doctor_through_the_binding(tmp_path):
     assert audit["fixed"] == 0
     assert audit["kept_branches"] == ["switchyard/alpha"]
     assert [i["kind"] for i in audit["issues"]] == ["stale_temp_file"]
+    # Recorded correction under SY-P153: assert target and detail alongside kind and fixed on doctor issues.
+    assert audit["issues"][0]["target"] == ".tmp-stale"
+    assert ".tmp-stale" in audit["issues"][0]["detail"]
     assert audit["issues"][0]["fixed"] is False
 
     repaired = switchyard.doctor(stack, fix=True)
     assert repaired["ok"] is True
     assert repaired["fixed"] == 1
     assert repaired["kept_branches"] == ["switchyard/alpha"]
+    # Recorded correction under SY-P153: assert target and detail on the repaired doctor issue as well.
+    assert repaired["issues"][0]["target"] == ".tmp-stale"
+    assert ".tmp-stale" in repaired["issues"][0]["detail"]
     assert repaired["issues"][0]["fixed"] is True
     assert not (tmp_path / "stack" / ".tmp-stale").exists()
 
@@ -817,13 +823,16 @@ def test_worktreeinclude_seeding_safe_release_and_doctor_through_the_binding(tmp
 
     report = switchyard.doctor(stack, fix=True)
     assert report["ok"] is False
+    # Recorded correction under SY-P153: include issue detail alongside kind and fixed when indexing by target.
     by_target = {
-        item["target"]: (item["kind"], item["fixed"])
+        item["target"]: (item["kind"], item["fixed"], item["detail"])
         for item in report["issues"]
         if item["target"].startswith("worktrees/")
     }
-    assert by_target["worktrees/clean-orphan"] == ("orphan_worktree_dir", True)
-    assert by_target["worktrees/dirty-orphan"] == ("dirty_orphan_worktree", False)
+    assert by_target["worktrees/clean-orphan"][:2] == ("orphan_worktree_dir", True)
+    assert "worktrees/clean-orphan" in by_target["worktrees/clean-orphan"][2]
+    assert by_target["worktrees/dirty-orphan"][:2] == ("dirty_orphan_worktree", False)
+    assert "worktrees/dirty-orphan" in by_target["worktrees/dirty-orphan"][2]
     assert not (tmp_path / "stack" / "worktrees" / "clean-orphan").exists()
     assert (dirty_wt / ".env.local").read_text() == "API_KEY=edited\n"
 
@@ -922,4 +931,365 @@ def test_s3_keyword_only_type_errors_and_corrupt_config_through_the_binding(tmp_
             switchyard.list(stack)
         with pytest.raises(switchyard.CorruptRegistryError):
             switchyard.doctor(stack)
+
+
+def test_s4_leases_renew_status_block_prune_expired_and_release_with_report_through_the_binding(
+    tmp_path,
+):
+    import inspect
+    import json
+    import subprocess
+    import threading
+    import time
+
+    for export in ("renew", "status", "release_with_report"):
+        assert export in switchyard.__all__
+
+    for fn in (
+        switchyard.claim,
+        switchyard.claim_profile,
+        switchyard.claim_routed,
+    ):
+        sig = inspect.signature(fn)
+        assert sig.parameters["ttl"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert sig.parameters["block"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert sig.parameters["poll_ms"].kind is inspect.Parameter.KEYWORD_ONLY
+
+    sig_renew = inspect.signature(switchyard.renew)
+    assert sig_renew.parameters["ttl"].kind is inspect.Parameter.KEYWORD_ONLY
+
+    sig_doc = inspect.signature(switchyard.doctor)
+    assert sig_doc.parameters["prune_expired"].kind is inspect.Parameter.KEYWORD_ONLY
+
+    stack = str(tmp_path / "stack")
+    switchyard.init(stack, range_count=2)
+
+    # Strict boolean and integer type checks.
+    with pytest.raises(TypeError):
+        switchyard.claim(stack, "alpha", ttl=True)
+    with pytest.raises(TypeError):
+        switchyard.claim(stack, "alpha", ttl="60")
+    with pytest.raises(switchyard.RefusalError):
+        switchyard.claim(stack, "alpha", ttl=0)
+    with pytest.raises(switchyard.RefusalError):
+        switchyard.claim(stack, "alpha", ttl=31_536_001)
+    with pytest.raises(TypeError):
+        switchyard.claim(stack, "alpha", wait=True, block=1)
+    with pytest.raises(switchyard.RefusalError):
+        switchyard.claim(stack, "alpha", block=True)
+    with pytest.raises(switchyard.RefusalError):
+        switchyard.claim(stack, "alpha", wait=True, poll_ms=100)
+    with pytest.raises(TypeError):
+        switchyard.claim(stack, "alpha", wait=True, block=True, poll_ms=True)
+    with pytest.raises(switchyard.RefusalError):
+        switchyard.claim(stack, "alpha", wait=True, block=True, poll_ms=10)
+    with pytest.raises(TypeError):
+        switchyard.doctor(stack, prune_expired=1)
+    with pytest.raises(TypeError):
+        switchyard.renew(stack, "alpha", 60)
+    with pytest.raises(TypeError):
+        switchyard.renew(stack, "alpha", ttl=False)
+
+    # Non-TTL claim keeps exact 8 Round-1 keys; TTL claim adds 9th key expires_at.
+    plain = switchyard.claim(stack, "plain-agent")
+    assert "expires_at" not in plain
+    assert len(plain) == 8
+
+    leased = switchyard.claim(stack, "leased-agent", ttl=120)
+    assert "expires_at" in leased
+    assert len(leased) == 9
+
+    renewed = switchyard.renew(stack, "plain-agent", ttl=600)
+    assert renewed["agent"] == "plain-agent"
+    assert isinstance(renewed["expires_at"], str)
+
+    # status across claimed, waiting, and absent.
+    st_claimed = switchyard.status(stack, "leased-agent")
+    assert st_claimed["status"] == "claimed"
+    assert st_claimed["dirty"] is False
+    assert st_claimed["ahead_commits"] == 0
+    assert st_claimed["record"]["agent"] == "leased-agent"
+    assert st_claimed["wait"] is None
+
+    st_absent = switchyard.status(stack, "nobody")
+    assert st_absent["status"] == "absent"
+    assert st_absent["record"] is None
+    assert st_absent["wait"] is None
+
+    wait_rec = switchyard.claim(stack, "waiter", wait=True, ttl=300)
+    assert "expires_at" not in wait_rec
+    st_wait = switchyard.status(stack, "waiter")
+    assert st_wait["status"] == "waiting"
+    assert st_wait["wait"]["agent"] == "waiter"
+    assert st_wait["record"] is None
+
+    # release_with_report on wait and on claim with furnishing failure.
+    rel_wait = switchyard.release_with_report(stack, "waiter")
+    assert rel_wait["outcome"] == "cancelled"
+    assert rel_wait["wait"]["agent"] == "waiter"
+    assert rel_wait["record"] is None
+    assert rel_wait["furnishing_failures"] == []
+
+    # Queue blocked-waiter and pre-create its branch so release_with_report captures furnishing_failures.
+    switchyard.claim(stack, "blocked-waiter", wait=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path / "stack" / "repo"),
+            "branch",
+            "switchyard/blocked-waiter",
+            "refs/heads/main",
+        ],
+        check=True,
+    )
+    rel_claim = switchyard.release_with_report(
+        stack, "plain-agent", keep_branch=True
+    )
+    assert rel_claim["outcome"] == "released"
+    assert rel_claim["kept_branch"] is True
+    assert rel_claim["record"]["agent"] == "plain-agent"
+    assert len(rel_claim["furnishing_failures"]) == 1
+    assert "blocked-waiter" in rel_claim["furnishing_failures"][0]
+    switchyard.release(stack, "blocked-waiter")
+
+    # Dirty expired claim quarantined, reported in doctor, and pruned by prune_expired=True.
+    wt_leased = tmp_path / "stack" / "worktrees" / "leased-agent"
+    (wt_leased / "dirty.txt").write_text("precious\n")
+    reg_path = tmp_path / "stack" / "switchyard-registry.json"
+    reg = json.loads(reg_path.read_text())
+    reg["claims"]["leased-agent"]["claimed_at"] = "2020-01-01T00:00:00+00:00"
+    reg["claims"]["leased-agent"]["expires_at"] = "2020-01-01T00:01:00+00:00"
+    reg_path.write_text(json.dumps(reg, indent=2) + "\n")
+
+    fresh = switchyard.claim(stack, "fresh-one")
+    assert fresh["agent"] == "fresh-one"
+    doc_before = switchyard.doctor(stack)
+    assert len(doc_before["quarantined_worktrees"]) == 1
+    assert doc_before["pruned_expired"] == []
+
+    doc_pruned = switchyard.doctor(stack, prune_expired=True)
+    assert doc_pruned["quarantined_worktrees"] == []
+    assert doc_pruned["pruned_expired"] == doc_before["quarantined_worktrees"]
+
+    # Blocking claim woken by concurrent thread release!
+    switchyard.claim(stack, "fresh-two")
+
+    stop_rel = threading.Event()
+
+    def delayed_release():
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not stop_rel.is_set():
+            if any(w["agent"] == "blocking-py" for w in switchyard.queue(stack)):
+                switchyard.release(stack, "fresh-one")
+                return
+            time.sleep(0.02)
+
+    releaser = threading.Thread(target=delayed_release)
+    releaser.start()
+    try:
+        woken = switchyard.claim(
+            stack, "blocking-py", wait=True, block=True, poll_ms=50, ttl=180
+        )
+    finally:
+        stop_rel.set()
+        releaser.join(timeout=5.0)
+    assert woken["agent"] == "blocking-py"
+    assert "expires_at" in woken
+
+
+def test_s4_docstrings_inclusive_bounds_profile_routed_block_timeout_and_sigint_through_the_binding(
+    tmp_path,
+):
+    import os
+    import signal
+    import threading
+    import time
+
+    def wait_until_queued(target_stack, agent_name, stop_event, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not stop_event.is_set():
+            if any(w["agent"] == agent_name for w in switchyard.queue(target_stack)):
+                return True
+            time.sleep(0.02)
+        return False
+
+    # 1. All 11 exported Python functions carry non-empty __doc__.
+    for name in (
+        "init",
+        "claim",
+        "claim_profile",
+        "claim_routed",
+        "renew",
+        "release",
+        "release_with_report",
+        "status",
+        "doctor",
+        "list",
+        "queue",
+    ):
+        fn = getattr(switchyard, name)
+        assert isinstance(fn.__doc__, str) and len(fn.__doc__.strip()) > 0, name
+
+    stack = str(tmp_path / "stack")
+    switchyard.init(stack, range_count=2)
+
+    # 2. release_with_report keyword-only and boolean/custom __index__ TypeError checks.
+    with pytest.raises(TypeError):
+        switchyard.release_with_report(stack, "alpha", True)
+    with pytest.raises(TypeError):
+        switchyard.release_with_report(stack, "alpha", keep_branch=1)
+    with pytest.raises(TypeError):
+        switchyard.release_with_report(stack, "alpha", safe=1)
+
+    class FakeIdx:
+        def __index__(self):
+            return 60
+
+    with pytest.raises(TypeError):
+        switchyard.claim(stack, "idx-ttl", ttl=FakeIdx())
+    with pytest.raises(TypeError):
+        switchyard.renew(stack, "idx-ttl", ttl=FakeIdx())
+    with pytest.raises(TypeError):
+        switchyard.claim(
+            stack, "idx-poll", wait=True, block=True, poll_ms=FakeIdx()
+        )
+
+    # 3. Inclusive ttl bounds (1 and 31_536_000) and inclusive poll_ms bounds (50 and 5000).
+    # Test ttl=1 in dedicated isolated stacks so 1-second wall-clock leases never race subsequent commands.
+    ttl1_stack = str(tmp_path / "ttl1-stack")
+    switchyard.init(ttl1_stack)
+    c_min = switchyard.claim(ttl1_stack, "min-ttl", ttl=1)
+    assert "expires_at" in c_min
+
+    renew_bounds_stack = str(tmp_path / "renew-bounds-stack")
+    switchyard.init(renew_bounds_stack, range_count=2)
+    switchyard.claim(renew_bounds_stack, "unb-min")
+    r_min = switchyard.renew(renew_bounds_stack, "unb-min", ttl=1)
+    assert r_min["agent"] == "unb-min"
+    assert "expires_at" in r_min
+    switchyard.claim(renew_bounds_stack, "unb-max")
+    r_max = switchyard.renew(renew_bounds_stack, "unb-max", ttl=31_536_000)
+    assert r_max["agent"] == "unb-max"
+    assert "expires_at" in r_max
+
+    c_hold_one = switchyard.claim(stack, "hold-one", ttl=31_536_000)
+    assert "expires_at" in c_hold_one
+    c_poll_max = switchyard.claim(
+        stack, "max-ttl", ttl=31_536_000, wait=True, block=True, poll_ms=5000
+    )
+    assert "expires_at" in c_poll_max
+
+    # 4. Blocking timeout (`wait_for=1, block=True, poll_ms=50`) raises RefusalError with zero ghost wait.
+    with pytest.raises(switchyard.RefusalError) as timeout_exc:
+        switchyard.claim(
+            stack, "py-timeout", wait=True, wait_for=1, block=True, poll_ms=50
+        )
+    assert "no longer queued" in str(timeout_exc.value)
+    assert switchyard.queue(stack) == []
+
+    # 5. Blocking `claim_profile` and `claim_routed` with `ttl` and `block=True`.
+    stop_t1 = threading.Event()
+
+    def release_both():
+        if wait_until_queued(stack, "prof-py", stop_t1):
+            switchyard.release(stack, "hold-one")
+            switchyard.release(stack, "max-ttl")
+
+    t1 = threading.Thread(target=release_both)
+    t1.start()
+    try:
+        prof_rec = switchyard.claim_profile(
+            stack, "prof-py", "standard", wait=True, block=True, poll_ms=50, ttl=300
+        )
+    finally:
+        stop_t1.set()
+        t1.join(timeout=5.0)
+    assert (prof_rec["port_start"], prof_rec["port_end"]) == (20000, 20019)
+    assert "expires_at" in prof_rec
+
+    stop_t2 = threading.Event()
+
+    def release_prof():
+        if wait_until_queued(stack, "routed-py", stop_t2):
+            switchyard.release(stack, "prof-py")
+
+    t2 = threading.Thread(target=release_prof)
+    t2.start()
+    try:
+        routed_rec = switchyard.claim_routed(
+            stack,
+            "routed-py",
+            "Run one server.",
+            "lean",
+            wait=True,
+            block=True,
+            poll_ms=50,
+            ttl=300,
+        )
+    finally:
+        stop_t2.set()
+        t2.join(timeout=5.0)
+    assert routed_rec["agent"] == "routed-py"
+    assert "expires_at" in routed_rec
+
+    # Occupy second slot so pool is full for SIGINT tests.
+    switchyard.claim(stack, "second-holder")
+
+    # 6a. Python `py.check_signals()` SIGINT cancels a pending wait cleanly and raises KeyboardInterrupt.
+    stop_sig = threading.Event()
+
+    def send_sigint_soon():
+        if wait_until_queued(stack, "sigint-pending", stop_sig):
+            time.sleep(0.03)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    sig_thread = threading.Thread(target=send_sigint_soon)
+    sig_thread.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            switchyard.claim(
+                stack, "sigint-pending", wait=True, block=True, poll_ms=100, ttl=120
+            )
+    finally:
+        stop_sig.set()
+        sig_thread.join(timeout=5.0)
+    assert switchyard.queue(stack) == []
+
+    # 6b. Python `py.check_signals()` SIGINT after wait was ALREADY furnished during sleep
+    #     preserves the live claim and worktree and returns the claim dictionary!
+    stop_race = threading.Event()
+    claim_done = threading.Event()
+
+    def furnish_then_sigint():
+        if wait_until_queued(stack, "sigint-furnished", stop_race):
+            time.sleep(0.05)
+            switchyard.release(stack, "second-holder")
+            if not claim_done.is_set():
+                os.kill(os.getpid(), signal.SIGINT)
+
+    race_thread = threading.Thread(target=furnish_then_sigint)
+    race_thread.start()
+    try:
+        preserved = switchyard.claim(
+            stack,
+            "sigint-furnished",
+            wait=True,
+            wait_for=30,
+            block=True,
+            poll_ms=5000,
+            ttl=120,
+        )
+        claim_done.set()
+    finally:
+        claim_done.set()
+        stop_race.set()
+        try:
+            race_thread.join(timeout=5.0)
+        except KeyboardInterrupt:
+            race_thread.join(timeout=5.0)
+    assert preserved["agent"] == "sigint-furnished"
+    assert (tmp_path / "stack" / "worktrees" / "sigint-furnished").is_dir()
+
+
 

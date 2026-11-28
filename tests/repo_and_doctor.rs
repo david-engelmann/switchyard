@@ -1643,12 +1643,14 @@ fn doctor_covers_empty_dir_detached_orphan_symlink_git_nested_unborn_temp_predic
         !out.contains("notes.tmp-backup.txt"),
         "unrelated file must not be reported: {out}"
     );
-    let issue_lines: Vec<(&str, &str, &str)> = out
+    // Recorded correction under SY-P153: assert the fourth `detail` field alongside `state`, `kind`, and `target` on every reported doctor issue.
+    let issue_lines: Vec<(&str, &str, &str, &str)> = out
         .lines()
         .filter_map(|line| line.strip_prefix("issue "))
         .map(|rest| {
             let mut parts = rest.splitn(4, ' ');
             (
+                parts.next().unwrap(),
                 parts.next().unwrap(),
                 parts.next().unwrap(),
                 parts.next().unwrap(),
@@ -1658,32 +1660,71 @@ fn doctor_covers_empty_dir_detached_orphan_symlink_git_nested_unborn_temp_predic
     assert_eq!(
         issue_lines,
         vec![
-            ("unfixed", "missing_worktree", "worktrees/active-missing"),
-            ("unfixed", "prunable_worktree", "worktrees/prunable-wt"),
+            (
+                "unfixed",
+                "missing_worktree",
+                "worktrees/active-missing",
+                "active claim active-missing is missing worktree directory worktrees/active-missing",
+            ),
+            (
+                "unfixed",
+                "prunable_worktree",
+                "worktrees/prunable-wt",
+                "stale prunable git worktree entry for worktrees/prunable-wt",
+            ),
             (
                 "unfixed",
                 "dirty_orphan_worktree",
-                "worktrees/aa-detached-orphan"
+                "worktrees/aa-detached-orphan",
+                "unclaimed worktree directory at worktrees/aa-detached-orphan holds detached or unreferenced commits ahead of main",
             ),
             (
                 "unfixed",
                 "orphan_worktree_dir",
-                "worktrees/bb-empty-orphan"
+                "worktrees/bb-empty-orphan",
+                "unclaimed empty worktree directory at worktrees/bb-empty-orphan",
             ),
             (
                 "unfixed",
                 "dirty_orphan_worktree",
-                "worktrees/cc-nested-unborn"
+                "worktrees/cc-nested-unborn",
+                "unclaimed worktree directory at worktrees/cc-nested-unborn holds uncommitted, untracked, or ignored changes",
             ),
-            ("unfixed", "dirty_orphan_worktree", "worktrees/dd-spoof-git"),
-            ("unfixed", "orphan_branch", "switchyard/cc-nested-unborn"),
-            ("unfixed", "orphan_branch", "switchyard/prunable-wt"),
-            ("unfixed", "orphan_branch", "switchyard/zz-orphan-branch"),
-            ("unfixed", "stale_temp_file", ".tmp-dir"),
+            (
+                "unfixed",
+                "dirty_orphan_worktree",
+                "worktrees/dd-spoof-git",
+                "unclaimed directory at worktrees/dd-spoof-git holds untracked files",
+            ),
+            (
+                "unfixed",
+                "orphan_branch",
+                "switchyard/cc-nested-unborn",
+                "unclaimed branch switchyard/cc-nested-unborn has 0 commits ahead of main",
+            ),
+            (
+                "unfixed",
+                "orphan_branch",
+                "switchyard/prunable-wt",
+                "unclaimed branch switchyard/prunable-wt has 0 commits ahead of main",
+            ),
+            (
+                "unfixed",
+                "orphan_branch",
+                "switchyard/zz-orphan-branch",
+                "unclaimed branch switchyard/zz-orphan-branch has 0 commits ahead of main",
+            ),
             (
                 "unfixed",
                 "stale_temp_file",
-                "switchyard-config.json.tmp-stale"
+                ".tmp-dir",
+                "stale temporary file .tmp-dir in stack root",
+            ),
+            (
+                "unfixed",
+                "stale_temp_file",
+                "switchyard-config.json.tmp-stale",
+                "stale temporary file switchyard-config.json.tmp-stale in stack root",
             ),
         ]
     );
@@ -2082,4 +2123,71 @@ fn symlink_env_smudge_filters_ignored_orphans_judge_arg_safe_corrupt_config_rout
     assert_eq!(code, 0, "{err}");
     assert!(!out.contains("kept"), "{out}");
     assert_eq!(out, "released judged\nports 20000-20019 returned\n");
+}
+
+#[test]
+fn doctor_reports_and_prunes_quarantined_expired_entries_and_refuses_symlinked_expired_dir() {
+    let base = temp_dir("doctor-prune-expired");
+    let stack = base.join("stack");
+    let stack_str = stack.to_string_lossy().into_owned();
+    let (code, _, err) = run_cli(&["init", "--stack", &stack_str]);
+    assert_eq!(code, 0, "{err}");
+
+    let expired_dir = stack.join(switchyard::EXPIRED_DIR_NAME);
+    fs::create_dir_all(expired_dir.join("alpha-1700000000000")).unwrap();
+    fs::write(
+        expired_dir.join("alpha-1700000000000/unsaved.txt"),
+        "precious\n",
+    )
+    .unwrap();
+    let outside = base.join("outside-keep.txt");
+    fs::write(&outside, "never delete outside target\n").unwrap();
+    std::os::unix::fs::symlink(&outside, expired_dir.join("beta-link")).unwrap();
+
+    // Read-only doctor reports quarantined_worktrees sorted without deleting them.
+    let audit = switchyard::doctor(&stack, false).unwrap();
+    assert!(audit.ok);
+    assert_eq!(
+        audit.quarantined_worktrees,
+        vec![
+            "expired/alpha-1700000000000".to_string(),
+            "expired/beta-link".to_string()
+        ]
+    );
+    assert!(audit.pruned_expired.is_empty());
+
+    // doctor --prune-expired removes all entries without following symlinks and removes empty expired/.
+    let (code, out, err) = run_cli(&["doctor", "--prune-expired", "--json", "--stack", &stack_str]);
+    assert_eq!(code, 0, "{err}");
+    let doc: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["quarantined_worktrees"], serde_json::json!([]));
+    assert_eq!(
+        doc["pruned_expired"],
+        serde_json::json!(["expired/alpha-1700000000000", "expired/beta-link"])
+    );
+    assert!(!expired_dir.exists());
+    assert_eq!(
+        fs::read_to_string(&outside).unwrap(),
+        "never delete outside target\n"
+    );
+
+    // Symlinked <stack>/expired refuses without following the symlink.
+    let outside_dir = base.join("outside-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("keep.txt"), "intact\n").unwrap();
+    std::os::unix::fs::symlink(&outside_dir, &expired_dir).unwrap();
+
+    for argv in [
+        vec!["doctor", "--stack", &stack_str],
+        vec!["doctor", "--prune-expired", "--stack", &stack_str],
+    ] {
+        let (code, _, err) = run_cli(&argv);
+        assert_eq!(code, 1, "{argv:?}: {err}");
+        assert!(err.contains("expired"), "{err}");
+    }
+    assert_eq!(
+        fs::read_to_string(outside_dir.join("keep.txt")).unwrap(),
+        "intact\n"
+    );
 }

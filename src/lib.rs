@@ -36,6 +36,21 @@ pub const ROUTING_LOG_NAME: &str = "switchyard-routing.jsonl";
 /// The queue log of obligation SY-23, an append-only evidence
 /// document that no command reads to decide anything.
 pub const QUEUE_LOG_NAME: &str = "switchyard-queue.jsonl";
+/// The claim lease expiry and quarantine log of obligation SY-32,
+/// an append-only evidence document that no command reads to
+/// decide anything.
+pub const CLAIMS_LOG_NAME: &str = "switchyard-claims.jsonl";
+/// The quarantine directory for dirty expired claim worktrees, of
+/// obligation SY-32.
+pub const EXPIRED_DIR_NAME: &str = "expired";
+/// The maximum claim lease duration in seconds (365 days), of
+/// obligation SY-32.
+pub const MAX_TTL_SECONDS: i64 = 31_536_000;
+/// Bounds and default for blocking wait polling in milliseconds, of
+/// obligation SY-33.
+pub const MIN_POLL_MS: u64 = 50;
+pub const MAX_POLL_MS: u64 = 5_000;
+pub const DEFAULT_POLL_MS: u64 = 200;
 /// The most waits that may stand in one stack, the bound of
 /// obligation SY-17.
 pub const QUEUE_BOUND: usize = 64;
@@ -139,6 +154,13 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+fn not_initialised(registry_path: &Path) -> Error {
+    Error::NotInitialised(format!(
+        "no registry at {}, run switchyard init to create the stack",
+        registry_path.display()
+    ))
+}
 
 fn corrupt(path: &Path, why: impl fmt::Display) -> Error {
     Error::Corrupt(format!("registry at {} is corrupt, {why}", path.display()))
@@ -302,7 +324,8 @@ pub fn resolve_path(path: &Path) -> PathBuf {
 }
 
 /// One recorded claim, carrying exactly the fields the registry
-/// format records.
+/// format records, with optional `expires_at` when bounded by a
+/// lease under obligation SY-32.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
     pub agent: String,
@@ -313,6 +336,7 @@ pub struct Record {
     pub database: String,
     pub env_file: String,
     pub claimed_at: String,
+    pub expires_at: Option<String>,
 }
 
 /// The port pool a stack allocates ranges from.
@@ -334,6 +358,10 @@ pub struct Registry {
     /// exactly while this list stands non-empty, under the
     /// presence rule of that obligation.
     pub waits: Vec<Wait>,
+    /// Optional per-agent claim lease durations in seconds for
+    /// standing waits requested with `--ttl`, omitted from the
+    /// registry document whenever empty, under obligation SY-32.
+    pub wait_claim_ttls: BTreeMap<String, u64>,
 }
 
 /// One recorded wait, carrying exactly the fields obligation
@@ -583,10 +611,13 @@ fn validate_registry(data: &JVal, path: &Path) -> Result<Registry> {
     if data.get("waits").is_some() {
         top_keys.push("waits");
     }
+    if data.get("wait_claim_ttls").is_some() {
+        top_keys.push("wait_claim_ttls");
+    }
     if !exact_keys(pairs, &top_keys) {
         return Err(corrupt(
             path,
-            "the top level fields are not exactly version and port_pool and claims, with waits standing only where a wait stands",
+            "the top level fields are not exactly version and port_pool and claims, with waits standing only where a wait stands and wait_claim_ttls standing only where a waited claim carries a ttl",
         ));
     }
     let version = data.get("version").unwrap();
@@ -652,7 +683,12 @@ fn validate_registry(data: &JVal, path: &Path) -> Result<Registry> {
                 ))
             }
         };
-        if !exact_keys(record_pairs, &RECORD_KEYS) {
+        let has_expires_at = record_value.get("expires_at").is_some();
+        let mut expected_record_keys: Vec<&str> = RECORD_KEYS.to_vec();
+        if has_expires_at {
+            expected_record_keys.push("expires_at");
+        }
+        if !exact_keys(record_pairs, &expected_record_keys) {
             return Err(corrupt(
                 path,
                 format!("the claim for {agent} does not carry exactly the recorded fields"),
@@ -697,6 +733,36 @@ fn validate_registry(data: &JVal, path: &Path) -> Result<Registry> {
                 ),
             ));
         }
+        let expires_at = match record_value.get("expires_at") {
+            None => None,
+            Some(JVal::Str(text)) if !text.is_empty() && is_valid_timestamp(text) => {
+                let (Some(exp_us), Some(claimed_us)) =
+                    (stamp_micros(text), stamp_micros(&claimed_at))
+                else {
+                    return Err(corrupt(
+                        path,
+                        format!(
+                            "the claim for {agent} has an expires_at that does not parse as a timestamp"
+                        ),
+                    ));
+                };
+                if exp_us < claimed_us {
+                    return Err(corrupt(
+                        path,
+                        format!("the claim for {agent} has an expires_at earlier than claimed_at"),
+                    ));
+                }
+                Some(text.clone())
+            }
+            Some(_) => {
+                return Err(corrupt(
+                    path,
+                    format!(
+                        "the claim for {agent} has an expires_at that does not parse as a timestamp"
+                    ),
+                ));
+            }
+        };
         let mut ports = [0i64; 2];
         for (slot, key) in ports.iter_mut().zip(["port_start", "port_end"].iter()) {
             match field(key).as_int() {
@@ -744,6 +810,7 @@ fn validate_registry(data: &JVal, path: &Path) -> Result<Registry> {
             database: field("database").as_str().unwrap().to_string(),
             env_file: field("env_file").as_str().unwrap().to_string(),
             claimed_at,
+            expires_at,
         });
     }
     ranges.sort();
@@ -767,12 +834,63 @@ fn validate_registry(data: &JVal, path: &Path) -> Result<Registry> {
         Some(value) => validate_waits(value, &claims, path)?,
         None => Vec::new(),
     };
+    let wait_claim_ttls = match data.get("wait_claim_ttls") {
+        Some(value) => validate_wait_claim_ttls(value, &waits, path)?,
+        None => BTreeMap::new(),
+    };
     Ok(Registry {
         version: REGISTRY_VERSION,
         port_pool: pool,
         claims,
         waits,
+        wait_claim_ttls,
     })
+}
+
+fn validate_wait_claim_ttls(
+    value: &JVal,
+    waits: &[Wait],
+    path: &Path,
+) -> Result<BTreeMap<String, u64>> {
+    let pairs = match value {
+        JVal::Obj(pairs) => pairs,
+        _ => return Err(corrupt(path, "wait_claim_ttls is not an object")),
+    };
+    if pairs.is_empty() {
+        return Err(corrupt(
+            path,
+            "wait_claim_ttls is empty, and wait_claim_ttls stands only where a waited claim carries a ttl",
+        ));
+    }
+    let standing_waits: BTreeSet<&str> = waits.iter().map(|w| w.agent.as_str()).collect();
+    let mut out = BTreeMap::new();
+    for (agent, raw_ttl) in pairs {
+        if validate_agent_name(agent).is_err() || !standing_waits.contains(agent.as_str()) {
+            return Err(corrupt(
+                path,
+                format!("wait_claim_ttls names agent {agent} that does not stand in waits"),
+            ));
+        }
+        let Some(seconds) = raw_ttl.as_int() else {
+            return Err(corrupt(
+                path,
+                format!("wait_claim_ttls for {agent} is not an integer"),
+            ));
+        };
+        if !(1..=MAX_TTL_SECONDS).contains(&seconds) {
+            return Err(corrupt(
+                path,
+                format!("wait_claim_ttls for {agent} is outside 1 to {MAX_TTL_SECONDS} seconds"),
+            ));
+        }
+        if out.insert(agent.clone(), seconds as u64).is_some() {
+            return Err(corrupt(
+                path,
+                format!("wait_claim_ttls repeats key {agent}"),
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// Validate the waits key of a registry document, under
@@ -924,10 +1042,7 @@ fn validate_waits(
 pub fn load_registry(stack: &Path) -> Result<Registry> {
     let path = stack.join(REGISTRY_NAME);
     if !path.exists() {
-        return Err(Error::NotInitialised(format!(
-            "no registry at {}, run switchyard init to create the stack",
-            path.display()
-        )));
+        return Err(not_initialised(&path));
     }
     if !path.is_file() {
         return Err(corrupt(&path, "the registry path is not a file"));
@@ -960,6 +1075,10 @@ pub fn load_registry(stack: &Path) -> Result<Registry> {
 
 /// The JSON object of one recorded wait, carrying exactly the
 /// fields obligation SY-18 names.
+pub fn wait_json_value(wait: &Wait) -> serde_json::Value {
+    wait_value(wait)
+}
+
 fn wait_value(wait: &Wait) -> serde_json::Value {
     let mut entry = serde_json::Map::new();
     entry.insert("agent".to_string(), wait.agent.clone().into());
@@ -997,19 +1116,29 @@ fn wait_value(wait: &Wait) -> serde_json::Value {
     serde_json::Value::Object(entry)
 }
 
+/// The JSON object of one recorded claim, carrying the eight Round 1
+/// fields and conditionally `expires_at` only when `Some`, under
+/// obligations SY-18, SY-32, and SY-34.
+pub fn record_json_value(record: &Record) -> serde_json::Value {
+    let mut entry = serde_json::Map::new();
+    entry.insert("agent".to_string(), record.agent.clone().into());
+    entry.insert("branch".to_string(), record.branch.clone().into());
+    entry.insert("claimed_at".to_string(), record.claimed_at.clone().into());
+    entry.insert("database".to_string(), record.database.clone().into());
+    entry.insert("env_file".to_string(), record.env_file.clone().into());
+    if let Some(expires_at) = &record.expires_at {
+        entry.insert("expires_at".to_string(), expires_at.clone().into());
+    }
+    entry.insert("port_end".to_string(), record.port_end.into());
+    entry.insert("port_start".to_string(), record.port_start.into());
+    entry.insert("worktree".to_string(), record.worktree.clone().into());
+    serde_json::Value::Object(entry)
+}
+
 fn registry_value(data: &Registry) -> serde_json::Value {
     let mut claims = serde_json::Map::new();
     for (agent, record) in &data.claims {
-        let mut entry = serde_json::Map::new();
-        entry.insert("agent".to_string(), record.agent.clone().into());
-        entry.insert("branch".to_string(), record.branch.clone().into());
-        entry.insert("claimed_at".to_string(), record.claimed_at.clone().into());
-        entry.insert("database".to_string(), record.database.clone().into());
-        entry.insert("env_file".to_string(), record.env_file.clone().into());
-        entry.insert("port_end".to_string(), record.port_end.into());
-        entry.insert("port_start".to_string(), record.port_start.into());
-        entry.insert("worktree".to_string(), record.worktree.clone().into());
-        claims.insert(agent.clone(), serde_json::Value::Object(entry));
+        claims.insert(agent.clone(), record_json_value(record));
     }
     let mut pool = serde_json::Map::new();
     pool.insert("range_count".to_string(), data.port_pool.range_count.into());
@@ -1019,6 +1148,16 @@ fn registry_value(data: &Registry) -> serde_json::Value {
     top.insert("claims".to_string(), serde_json::Value::Object(claims));
     top.insert("port_pool".to_string(), serde_json::Value::Object(pool));
     top.insert("version".to_string(), data.version.into());
+    if !data.wait_claim_ttls.is_empty() {
+        let mut ttls = serde_json::Map::new();
+        for (agent, ttl) in &data.wait_claim_ttls {
+            ttls.insert(agent.clone(), (*ttl).into());
+        }
+        top.insert(
+            "wait_claim_ttls".to_string(),
+            serde_json::Value::Object(ttls),
+        );
+    }
     if !data.waits.is_empty() {
         let waits: Vec<serde_json::Value> = data.waits.iter().map(wait_value).collect();
         top.insert("waits".to_string(), serde_json::Value::Array(waits));
@@ -1185,6 +1324,23 @@ pub struct ClaimOptions {
     pub probe_ports: bool,
 }
 
+/// Optional per-call claim flags including lease `ttl`, under
+/// obligations SY-30 and SY-32.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClaimCallOptions {
+    pub probe_ports: bool,
+    pub ttl: Option<i64>,
+}
+
+impl From<ClaimOptions> for ClaimCallOptions {
+    fn from(options: ClaimOptions) -> Self {
+        Self {
+            probe_ports: options.probe_ports,
+            ttl: None,
+        }
+    }
+}
+
 /// Seam for point-in-time loopback port probing, under obligation SY-30.
 pub trait PortProber {
     fn is_port_free(&self, port: u16) -> bool;
@@ -1224,6 +1380,14 @@ pub struct ReleaseOptions {
     pub safe: bool,
 }
 
+/// Optional repair and quarantine-pruning flags for
+/// `doctor_with_options`, under obligations SY-29 and SY-32.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DoctorOptions {
+    pub fix: bool,
+    pub prune_expired: bool,
+}
+
 /// One stack health issue reported by `doctor`, under obligation SY-29.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorIssue {
@@ -1234,13 +1398,79 @@ pub struct DoctorIssue {
 }
 
 /// Full stack health audit report returned by `doctor`, under
-/// obligation SY-29.
+/// obligations SY-29 and SY-32.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorReport {
     pub ok: bool,
     pub fixed: usize,
     pub issues: Vec<DoctorIssue>,
     pub kept_branches: Vec<String>,
+    pub quarantined_worktrees: Vec<String>,
+    pub pruned_expired: Vec<String>,
+}
+
+/// Full `doctor_with_options` outcome carrying any `SY-25` furnishing
+/// failures encountered while sweeping expired claims under `--fix`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoctorOutcome {
+    pub report: DoctorReport,
+    pub furnishing_failures: Vec<FurnishingFailure>,
+}
+
+/// Outcome returned by `renew_claim`, under obligation SY-32.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenewReport {
+    pub agent: String,
+    pub expires_at: String,
+    pub record: Record,
+    pub furnishing_failures: Vec<FurnishingFailure>,
+}
+
+/// Agent position kind reported by `agent_status`, under obligation SY-34.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKind {
+    Claimed,
+    Waiting,
+    Absent,
+}
+
+impl StatusKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StatusKind::Claimed => "claimed",
+            StatusKind::Waiting => "waiting",
+            StatusKind::Absent => "absent",
+        }
+    }
+}
+
+/// Read-only inspection report for one agent, under obligation SY-34.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentStatus {
+    pub agent: String,
+    pub status: StatusKind,
+    pub record: Option<Record>,
+    pub wait: Option<Wait>,
+    pub dirty: Option<bool>,
+    pub ahead_commits: Option<u64>,
+}
+
+/// Outcome of `cancel_wait_only`, under obligation SY-33.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CancelWaitOutcome {
+    Claimed(Record),
+    Cancelled(Wait),
+    Absent,
+}
+
+/// Outcome of one under-lock wakeup step of a blocking wait, under
+/// obligation SY-33.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PollWaitStep {
+    Claimed(Record),
+    StillWaiting,
+    Cancelled(Wait),
+    Gone,
 }
 
 fn effective_base_branch(config: Option<&StackConfig>) -> &str {
@@ -1903,15 +2133,14 @@ fn recreate_lock(stack: &Path, lock_path: &Path) -> Result<fs::File> {
         })
 }
 
-fn locked_for_doctor(stack: &Path, fix: bool) -> Result<Option<Locked>> {
-    if fix {
+fn locked_for_doctor(stack: &Path, mutating: bool) -> Result<Option<Locked>> {
+    if mutating {
         return locked(stack).map(Some);
     }
     let lock_path = stack.join(LOCK_NAME);
     for _ in 0..LOCK_ACQUIRE_ATTEMPTS {
         let file = match fs::OpenOptions::new()
             .read(true)
-            .write(true)
             .create(false)
             .open(&lock_path)
         {
@@ -1919,10 +2148,7 @@ fn locked_for_doctor(stack: &Path, fix: bool) -> Result<Option<Locked>> {
             Err(exc) if exc.kind() == io::ErrorKind::NotFound => {
                 let reg_path = stack.join(REGISTRY_NAME);
                 if !reg_path.exists() {
-                    return Err(Error::NotInitialised(format!(
-                        "no registry at {}, run switchyard init to create the stack",
-                        reg_path.display()
-                    )));
+                    return Err(not_initialised(&reg_path));
                 }
                 return Ok(None);
             }
@@ -1933,7 +2159,7 @@ fn locked_for_doctor(stack: &Path, fix: bool) -> Result<Option<Locked>> {
                 )));
             }
         };
-        file.lock().map_err(|exc| {
+        file.lock_shared().map_err(|exc| {
             Error::plain(format!(
                 "the lock file at {} cannot be locked, {exc}",
                 lock_path.display()
@@ -1986,22 +2212,55 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+fn format_epoch_micros(total_micros: i128) -> Option<String> {
+    let secs = total_micros.div_euclid(1_000_000);
+    let micros = total_micros.rem_euclid(1_000_000) as u32;
+    let days_i128 = secs.div_euclid(86_400);
+    let days = i64::try_from(days_i128).ok()?;
+    let (year, month, day) = civil_from_days(days);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let rest = secs.rem_euclid(86_400) as i64;
+    let (hour, minute, second) = (rest / 3600, (rest % 3600) / 60, rest % 60);
+    if micros == 0 {
+        Some(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00"
+        ))
+    } else {
+        Some(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00"
+        ))
+    }
+}
+
+/// Add `ttl_seconds` (`1..=MAX_TTL_SECONDS`) to a validated timestamp
+/// and format the resulting UTC ISO 8601 instant.
+pub fn add_seconds_to_stamp(instant: &str, ttl_seconds: i64) -> Result<String> {
+    validate_required_ttl(ttl_seconds)?;
+    let Some(base_micros) = stamp_micros(instant) else {
+        return Err(Error::plain(format!(
+            "cannot compute lease expiry from invalid timestamp {}",
+            py_repr(instant)
+        )));
+    };
+    let target = base_micros
+        .checked_add(i128::from(ttl_seconds) * 1_000_000)
+        .and_then(format_epoch_micros)
+        .ok_or_else(|| {
+            Error::plain("computed lease expiry timestamp exceeds supported 4-digit ISO 8601 year")
+        })?;
+    Ok(target)
+}
+
 /// The instant a claim is made, stamped the way Python's
 /// datetime.now(timezone.utc).isoformat stamps it.
 fn now_stamp() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let secs = now.as_secs() as i64;
-    let micros = now.subsec_micros();
-    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
-    let rest = secs.rem_euclid(86_400);
-    let (hour, minute, second) = (rest / 3600, (rest % 3600) / 60, rest % 60);
-    if micros == 0 {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
-    } else {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00")
-    }
+    let total_micros = now.as_secs() as i128 * 1_000_000 + now.subsec_micros() as i128;
+    format_epoch_micros(total_micros).unwrap_or_else(|| "1970-01-01T00:00:00+00:00".to_string())
 }
 
 /// The inverse of civil_from_days, the number of days from the
@@ -2166,15 +2425,31 @@ fn wait_expired(wait: &Wait, instant: &str) -> bool {
     now >= recorded + bound as i128 * 1_000_000
 }
 
+/// Whether a claim lease stands expired at an instant, under
+/// obligation SY-32.
+fn claim_expired(record: &Record, instant: &str) -> bool {
+    let Some(expires_at) = &record.expires_at else {
+        return false;
+    };
+    let (Some(exp), Some(now)) = (stamp_micros(expires_at), stamp_micros(instant)) else {
+        return false;
+    };
+    now >= exp
+}
+
 /// Remove the waits that stand expired at an instant from a
 /// loaded registry, returning them in the order they were
-/// recorded. The removal takes effect only in the publish of the
-/// operation that swept, so a refusing operation publishes
-/// nothing and the expired waits stay recorded.
+/// recorded and removing any matching `wait_claim_ttls` entries.
+/// The removal takes effect only in the publish of the operation
+/// that swept, so a refusing operation publishes nothing and the
+/// expired waits stay recorded.
 fn sweep_expired(data: &mut Registry, instant: &str) -> Vec<Wait> {
     let (standing, expired): (Vec<Wait>, Vec<Wait>) = std::mem::take(&mut data.waits)
         .into_iter()
         .partition(|wait| !wait_expired(wait, instant));
+    for wait in &expired {
+        data.wait_claim_ttls.remove(&wait.agent);
+    }
     data.waits = standing;
     expired
 }
@@ -3938,6 +4213,7 @@ fn init_stack_with_options_and_git(
             port_pool: pool,
             claims: BTreeMap::new(),
             waits: Vec::new(),
+            wait_claim_ttls: BTreeMap::new(),
         };
         save_registry(&stack, &data)?;
         Ok(pool)
@@ -4544,6 +4820,24 @@ pub fn claim_with_options(stack: &Path, agent: &str, options: ClaimOptions) -> R
     claim_with_prober(stack, agent, options, &LoopbackProber)
 }
 
+/// Allocate a plain claim with per-call `probe_ports` and lease
+/// `ttl` options, returning any `SY-25` furnishing failures from a
+/// lazy expired-claim sweep alongside the allocated `Record`.
+pub fn claim_with_call_options(
+    stack: &Path,
+    agent: &str,
+    options: ClaimCallOptions,
+) -> Result<(Record, Vec<FurnishingFailure>)> {
+    claim_with_call_full(
+        stack,
+        agent,
+        options,
+        &ProcessGit,
+        &LoopbackProber,
+        &save_registry,
+    )
+}
+
 /// Allocate a plain claim with an explicit `PortProber` seam, under
 /// obligation SY-30.
 pub fn claim_with_prober(
@@ -4553,6 +4847,47 @@ pub fn claim_with_prober(
     prober: &dyn PortProber,
 ) -> Result<Record> {
     claim_with_full(stack, agent, options, &ProcessGit, prober, &save_registry)
+}
+
+/// Refuse a claim lease duration outside `1..=MAX_TTL_SECONDS`,
+/// under obligation SY-32.
+pub fn validate_required_ttl(ttl: i64) -> Result<()> {
+    if !(1..=MAX_TTL_SECONDS).contains(&ttl) {
+        return Err(Error::plain(format!(
+            "a claim lease ttl must be between 1 and {MAX_TTL_SECONDS} seconds, not {ttl}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse an optional claim lease duration outside
+/// `1..=MAX_TTL_SECONDS`, under obligation SY-32.
+pub fn validate_ttl(ttl: Option<i64>) -> Result<()> {
+    if let Some(seconds) = ttl {
+        validate_required_ttl(seconds)?;
+    }
+    Ok(())
+}
+
+/// Refuse a blocking poll interval outside `MIN_POLL_MS..=MAX_POLL_MS`,
+/// under obligation SY-33.
+pub fn validate_poll_ms(poll_ms: u64) -> Result<()> {
+    if !(MIN_POLL_MS..=MAX_POLL_MS).contains(&poll_ms) {
+        return Err(Error::plain(format!(
+            "poll_ms must be between {MIN_POLL_MS} and {MAX_POLL_MS} milliseconds, not {poll_ms}"
+        )));
+    }
+    Ok(())
+}
+
+/// Format one `FurnishingFailure` in the canonical `SY-25` wording
+/// shared by CLI error notes, `release --json`, and Python
+/// `release_with_report`.
+pub fn format_furnishing_failure(failure: &FurnishingFailure) -> String {
+    format!(
+        "the wait of agent {} was skipped, furnishing it failed, {}",
+        failure.agent, failure.message
+    )
 }
 
 /// The opening every claim shape shares once the stack stands
@@ -4622,6 +4957,433 @@ fn refuse_queue_full(data: &Registry) -> Result<()> {
     Ok(())
 }
 
+struct ClaimExpiryLine {
+    agent: String,
+    branch: String,
+    claimed_at: String,
+    expired_at: String,
+    expires_at: String,
+    port_start: i64,
+    port_end: i64,
+    quarantined_to: Option<String>,
+}
+
+impl ClaimExpiryLine {
+    fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("agent".to_string(), self.agent.clone().into());
+        obj.insert("branch".to_string(), self.branch.clone().into());
+        obj.insert("claimed_at".to_string(), self.claimed_at.clone().into());
+        obj.insert("event".to_string(), "expired".into());
+        obj.insert("expired_at".to_string(), self.expired_at.clone().into());
+        obj.insert("expires_at".to_string(), self.expires_at.clone().into());
+        obj.insert("port_end".to_string(), self.port_end.into());
+        obj.insert("port_start".to_string(), self.port_start.into());
+        obj.insert(
+            "quarantined_to".to_string(),
+            match &self.quarantined_to {
+                Some(rel) => rel.clone().into(),
+                None => serde_json::Value::Null,
+            },
+        );
+        obj
+    }
+}
+
+fn append_claim_expiries(stack: &Path, lines: &[ClaimExpiryLine]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let path = stack.join(CLAIMS_LOG_NAME);
+    if let Ok(meta) = path.symlink_metadata() {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(Error::plain(format!(
+                "the claims log at {} is not a regular file",
+                path.display()
+            )));
+        }
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|exc| {
+            Error::plain(format!(
+                "the claims log at {} cannot be opened, {exc}",
+                path.display()
+            ))
+        })?;
+    for entry in lines {
+        let rendered = serde_json::Value::Object(entry.fields()).to_string();
+        file.write_all(rendered.as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .map_err(|exc| {
+                Error::plain(format!(
+                    "the claims log at {} cannot be written, {exc}",
+                    path.display()
+                ))
+            })?;
+    }
+    file.sync_all().map_err(|exc| {
+        Error::plain(format!(
+            "the claims log at {} cannot be synced, {exc}",
+            path.display()
+        ))
+    })
+}
+
+fn prune_single_missing_worktree(
+    git: &dyn GitRunner,
+    repo: &Path,
+    wt_path: &Path,
+    active_worktree_paths: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    let all_prunable = prunable_worktrees(git, repo)?;
+    let any_active_prunable = all_prunable
+        .iter()
+        .any(|p| active_worktree_paths.contains(&resolve_path(p)));
+    if any_active_prunable {
+        let mut target_set = BTreeSet::new();
+        target_set.insert(resolve_path(wt_path));
+        prune_targeted_orphan_worktrees(repo, &target_set, active_worktree_paths);
+        Ok(())
+    } else {
+        git_checked(git, repo, &["worktree", "prune"]).map(|_| ())
+    }
+}
+
+fn is_expired_worktree_clean(
+    git: &dyn GitRunner,
+    stack: &Path,
+    repo: &Path,
+    wt_path: &Path,
+    branch: &str,
+    seed_files: &[SeedFile],
+) -> bool {
+    if !worktree_belongs_to_repo(git, wt_path, repo) {
+        return false;
+    }
+    let expected_ref = format!("refs/heads/{branch}");
+    let Ok(sym) = git_result(git, wt_path, &["symbolic-ref", "--quiet", "HEAD"]) else {
+        return false;
+    };
+    let sym_ref = std::str::from_utf8(trim_line_endings(&sym.stdout_bytes)).ok();
+    if sym.code != 0 || sym_ref != Some(expected_ref.as_str()) {
+        return false;
+    }
+    let Ok(branch_check) = git_result(
+        git,
+        repo,
+        &["rev-parse", "--verify", "--quiet", &expected_ref],
+    ) else {
+        return false;
+    };
+    if branch_check.code != 0 {
+        return false;
+    }
+    match wt_path.join(".switchyard.db").symlink_metadata() {
+        Err(exc) if exc.kind() == io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    match wt_path.join(ENV_NAME).symlink_metadata() {
+        Err(exc) if exc.kind() == io::ErrorKind::NotFound => {}
+        Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+        _ => return false,
+    }
+    matches!(
+        worktree_has_unsaved_changes(git, stack, wt_path, true, seed_files),
+        Ok(false)
+    )
+}
+
+fn ensure_real_expired_dir(stack: &Path) -> Result<PathBuf> {
+    let expired_root = stack.join(EXPIRED_DIR_NAME);
+    match expired_root.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(Error::plain(format!(
+                    "expired quarantine path at {} is not a real directory",
+                    expired_root.display()
+                )));
+            }
+        }
+        Err(exc) if exc.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(&expired_root).map_err(|e| {
+                Error::plain(format!(
+                    "expired quarantine directory at {} cannot be created, {e}",
+                    expired_root.display()
+                ))
+            })?;
+        }
+        Err(exc) => {
+            return Err(Error::plain(format!(
+                "expired quarantine path at {} cannot be inspected, {exc}",
+                expired_root.display()
+            )));
+        }
+    }
+    Ok(expired_root)
+}
+
+fn next_quarantine_destination(
+    expired_root: &Path,
+    agent: &str,
+    instant: &str,
+) -> Result<(String, PathBuf)> {
+    let unix_ms = stamp_micros(instant)
+        .map(|us| us.div_euclid(1_000))
+        .unwrap_or(0);
+    let base_name = format!("{agent}-{unix_ms}");
+    let mut suffix: u64 = 0;
+    loop {
+        let candidate_name = if suffix == 0 {
+            base_name.clone()
+        } else {
+            format!("{base_name}-{suffix}")
+        };
+        let candidate_path = expired_root.join(&candidate_name);
+        match candidate_path.symlink_metadata() {
+            Err(exc) if exc.kind() == io::ErrorKind::NotFound => {
+                return Ok((
+                    format!("{EXPIRED_DIR_NAME}/{candidate_name}"),
+                    candidate_path,
+                ));
+            }
+            Ok(_) => {
+                suffix += 1;
+            }
+            Err(exc) => {
+                return Err(Error::plain(format!(
+                    "quarantine candidate at {} cannot be inspected, {exc}",
+                    candidate_path.display()
+                )));
+            }
+        }
+    }
+}
+
+/// Sweep expired claims on disk and in `data.claims` (without yet
+/// running `serve_offers` or publishing), preserving
+/// `refs/heads/switchyard/<agent>` in `<stack>/repo` and quarantining
+/// any non-clean worktree into `<stack>/expired/<agent>-<unix_ms>`,
+/// under obligation SY-32.
+fn sweep_expired_claims_fs(
+    data: &mut Registry,
+    stack: &Path,
+    instant: &str,
+    config: Option<&StackConfig>,
+    git: &dyn GitRunner,
+) -> Result<Vec<ClaimExpiryLine>> {
+    let expired_records: Vec<Record> = data
+        .claims
+        .values()
+        .filter(|rec| claim_expired(rec, instant))
+        .cloned()
+        .collect();
+    if expired_records.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let worktrees_root = stack.join(WORKTREES_NAME);
+    match worktrees_root.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            return Err(Error::plain(format!(
+                "worktrees path at {} is not a real directory",
+                worktrees_root.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(exc) if exc.kind() == io::ErrorKind::NotFound => {}
+        Err(exc) => {
+            return Err(Error::plain(format!(
+                "worktrees path at {} cannot be inspected, {exc}",
+                worktrees_root.display()
+            )));
+        }
+    }
+    for rec in &expired_records {
+        let wt_path = stack.join(&rec.worktree);
+        if let Ok(meta) = wt_path.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                return Err(Error::plain(format!(
+                    "worktree path at {} is a symbolic link and will not be traversed",
+                    wt_path.display()
+                )));
+            }
+        }
+    }
+    let expired_check = stack.join(EXPIRED_DIR_NAME);
+    match expired_check.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            return Err(Error::plain(format!(
+                "expired quarantine path at {} is not a real directory",
+                expired_check.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(exc) if exc.kind() == io::ErrorKind::NotFound => {}
+        Err(exc) => {
+            return Err(Error::plain(format!(
+                "expired quarantine path at {} cannot be inspected, {exc}",
+                expired_check.display()
+            )));
+        }
+    }
+    let log_check = stack.join(CLAIMS_LOG_NAME);
+    if let Ok(meta) = log_check.symlink_metadata() {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(Error::plain(format!(
+                "the claims log at {} is not a regular file",
+                log_check.display()
+            )));
+        }
+    }
+
+    let repo = stack.join(REPO_NAME);
+    let seed_files = config.map(|cfg| cfg.seed_files.as_slice()).unwrap_or(&[]);
+    let remaining_active_worktrees: BTreeSet<PathBuf> = data
+        .claims
+        .values()
+        .filter(|rec| !claim_expired(rec, instant))
+        .map(|rec| resolve_path(&stack.join(&rec.worktree)))
+        .collect();
+
+    let mut lines = Vec::with_capacity(expired_records.len());
+    for rec in expired_records {
+        let wt_path = stack.join(&rec.worktree);
+        let quarantined_to = match wt_path.symlink_metadata() {
+            Err(exc) if exc.kind() == io::ErrorKind::NotFound => {
+                prune_single_missing_worktree(git, &repo, &wt_path, &remaining_active_worktrees)?;
+                None
+            }
+            Err(exc) => {
+                return Err(Error::plain(format!(
+                    "worktree path at {} cannot be inspected, {exc}",
+                    wt_path.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Error::plain(format!(
+                    "worktree path at {} is a symbolic link and will not be traversed",
+                    wt_path.display()
+                )));
+            }
+            Ok(meta)
+                if meta.file_type().is_dir()
+                    && is_expired_worktree_clean(
+                        git,
+                        stack,
+                        &repo,
+                        &wt_path,
+                        &rec.branch,
+                        seed_files,
+                    ) =>
+            {
+                let removed = git_result(
+                    git,
+                    &repo,
+                    &[
+                        OsStr::new("worktree"),
+                        OsStr::new("remove"),
+                        OsStr::new("--force"),
+                        wt_path.as_os_str(),
+                    ],
+                )?;
+                if removed.code != 0 {
+                    if !wt_path.exists() {
+                        prune_single_missing_worktree(
+                            git,
+                            &repo,
+                            &wt_path,
+                            &remaining_active_worktrees,
+                        )?;
+                    } else {
+                        return Err(Error::plain(format!(
+                            "git worktree remove --force {} failed with exit {}, {}",
+                            wt_path.display(),
+                            removed.code,
+                            git_detail(&removed)
+                        )));
+                    }
+                }
+                None
+            }
+            Ok(_) => {
+                let expired_root = ensure_real_expired_dir(stack)?;
+                let (rel_dest, abs_dest) =
+                    next_quarantine_destination(&expired_root, &rec.agent, instant)?;
+                fs::rename(&wt_path, &abs_dest).map_err(|exc| {
+                    Error::plain(format!(
+                        "dirty expired worktree at {} cannot be quarantined to {}, {exc}",
+                        wt_path.display(),
+                        abs_dest.display()
+                    ))
+                })?;
+                if let Ok(dir_handle) = fs::File::open(&expired_root) {
+                    let _ = dir_handle.sync_all();
+                }
+                if let Ok(wt_handle) = fs::File::open(&worktrees_root) {
+                    let _ = wt_handle.sync_all();
+                }
+                prune_single_missing_worktree(git, &repo, &wt_path, &remaining_active_worktrees)?;
+                Some(rel_dest)
+            }
+        };
+        data.claims.remove(&rec.agent);
+        lines.push(ClaimExpiryLine {
+            agent: rec.agent,
+            branch: rec.branch,
+            claimed_at: rec.claimed_at,
+            expired_at: instant.to_string(),
+            expires_at: rec.expires_at.unwrap_or_default(),
+            port_start: rec.port_start,
+            port_end: rec.port_end,
+            quarantined_to,
+        });
+    }
+    Ok(lines)
+}
+
+/// Sweep expired claims and expired waits for a claim-side phase:
+/// when one or more claims expired, runs `serve_offers` so standing
+/// waits get first dibs on freed ranges, appends `switchyard-claims.jsonl`
+/// and `switchyard-queue.jsonl` lines, and publishes `data` immediately;
+/// when zero claims expired, sweeps expired waits in memory only so
+/// refusing operations touch nothing on disk (`SY-22`).
+#[allow(clippy::too_many_arguments)]
+fn sweep_claims_and_waits_for_claim(
+    data: &mut Registry,
+    stack: &Path,
+    instant: &str,
+    config: Option<&StackConfig>,
+    lock: &Locked,
+    git: &dyn GitRunner,
+    prober: &dyn PortProber,
+    saver: &dyn Fn(&Path, &Registry) -> Result<()>,
+) -> Result<(Vec<Wait>, Vec<FurnishingFailure>)> {
+    let claim_lines = sweep_expired_claims_fs(data, stack, instant, config, git)?;
+    let expired_waits = sweep_expired(data, instant);
+    if claim_lines.is_empty() {
+        return Ok((expired_waits, Vec::new()));
+    }
+    let failures = publish_expired_claim_sweep_only(
+        data,
+        stack,
+        instant,
+        None,
+        &claim_lines,
+        &expired_waits,
+        config,
+        lock,
+        git,
+        prober,
+        saver,
+    )?;
+    Ok((Vec::new(), failures))
+}
+
 fn claim_with(
     stack: &Path,
     agent: &str,
@@ -4646,16 +5408,38 @@ fn claim_with_full(
     prober: &dyn PortProber,
     saver: &dyn Fn(&Path, &Registry) -> Result<()>,
 ) -> Result<Record> {
+    claim_with_call_full(stack, agent, options.into(), git, prober, saver).map(|(rec, _)| rec)
+}
+
+fn claim_with_call_full(
+    stack: &Path,
+    agent: &str,
+    options: ClaimCallOptions,
+    git: &dyn GitRunner,
+    prober: &dyn PortProber,
+    saver: &dyn Fn(&Path, &Registry) -> Result<()>,
+) -> Result<(Record, Vec<FurnishingFailure>)> {
     let stack = resolve_path(stack);
     validate_agent_name(agent)?;
+    validate_ttl(options.ttl)?;
     let (lock, mut data, config) = claim_prologue(&stack, git)?;
     let instant = now_stamp();
-    let expired = sweep_expired(&mut data, &instant);
+    let (expired, failures) = sweep_claims_and_waits_for_claim(
+        &mut data,
+        &stack,
+        &instant,
+        config.as_ref(),
+        &lock,
+        git,
+        prober,
+        saver,
+    )?;
     refuse_standing_position(&data, agent)?;
-    allocate_locked(AllocParts {
+    let record = allocate_locked(AllocParts {
         stack: &stack,
         agent,
         draw: 1,
+        ttl: options.ttl,
         config: config.as_ref(),
         probe_ports: options.probe_ports,
         preselected_span: None,
@@ -4667,7 +5451,8 @@ fn claim_with_full(
         routing: None,
         expired,
         instant,
-    })
+    })?;
+    Ok((record, failures))
 }
 
 /// The inputs of the shared allocation attempt, bundled because
@@ -4677,6 +5462,7 @@ struct AllocParts<'a> {
     stack: &'a Path,
     agent: &'a str,
     draw: i64,
+    ttl: Option<i64>,
     config: Option<&'a StackConfig>,
     probe_ports: bool,
     preselected_span: Option<(i64, i64)>,
@@ -4762,6 +5548,7 @@ fn furnish_claim(
     stack: &Path,
     agent: &str,
     draw: i64,
+    ttl: Option<i64>,
     config: Option<&StackConfig>,
     probe_ports: bool,
     preselected_span: Option<(i64, i64)>,
@@ -4782,21 +5569,27 @@ fn furnish_claim(
         stack,
         agent,
         (port_start, port_end),
+        ttl,
         config,
         claimed_at,
         git,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn furnish_claim_on_span(
     data: &mut Registry,
     stack: &Path,
     agent: &str,
     (port_start, port_end): (i64, i64),
+    ttl: Option<i64>,
     config: Option<&StackConfig>,
     claimed_at: &str,
     git: &dyn GitRunner,
 ) -> Result<Furnished> {
+    let expires_at = ttl
+        .map(|seconds| add_seconds_to_stamp(claimed_at, seconds))
+        .transpose()?;
     let base_branch = effective_base_branch(config);
     let env_template = config.and_then(|cfg| cfg.env_template.as_deref());
     let seed_files = config.map(|cfg| cfg.seed_files.as_slice()).unwrap_or(&[]);
@@ -4814,6 +5607,7 @@ fn furnish_claim_on_span(
         database: database_name(agent),
         env_file: env_rel.clone(),
         claimed_at: claimed_at.to_string(),
+        expires_at,
     };
     let listed = git_result(git, &repo, &["branch", "--list", &branch])?;
     let branch_preexisted = listed.code == 0 && !listed.stdout.trim().is_empty();
@@ -4887,6 +5681,7 @@ fn allocate_locked(parts: AllocParts) -> Result<Record> {
         stack,
         agent,
         draw,
+        ttl,
         config,
         probe_ports,
         preselected_span,
@@ -4904,6 +5699,7 @@ fn allocate_locked(parts: AllocParts) -> Result<Record> {
         stack,
         agent,
         draw,
+        ttl,
         config,
         probe_ports,
         preselected_span,
@@ -4971,7 +5767,7 @@ type OfferOutcome = (
 fn serve_offers(
     data: &mut Registry,
     stack: &Path,
-    instant: &str,
+    explicit_instant: Option<&str>,
     config: Option<&StackConfig>,
     git: &dyn GitRunner,
     prober: &dyn PortProber,
@@ -4981,13 +5777,30 @@ fn serve_offers(
     let mut offers: Vec<Furnished> = Vec::new();
     let mut spans: BTreeMap<String, (i64, i64)> = BTreeMap::new();
     let mut failures: Vec<FurnishingFailure> = Vec::new();
+    let live_offer_stamp;
+    let offer_instant = match explicit_instant {
+        Some(stamp) => stamp,
+        None => {
+            live_offer_stamp = now_stamp();
+            live_offer_stamp.as_str()
+        }
+    };
     for wait in offer_order(&data.waits) {
         let draw = settled_draw(&wait.profile);
         let Ok(span) = select_span(data, draw, effective_probe, prober) else {
             continue;
         };
-        let done = match furnish_claim_on_span(data, stack, &wait.agent, span, config, instant, git)
-        {
+        let wait_ttl = data.wait_claim_ttls.get(&wait.agent).map(|&n| n as i64);
+        let done = match furnish_claim_on_span(
+            data,
+            stack,
+            &wait.agent,
+            span,
+            wait_ttl,
+            config,
+            offer_instant,
+            git,
+        ) {
             Ok(done) => done,
             Err(exc) => {
                 failures.push(FurnishingFailure {
@@ -5006,6 +5819,9 @@ fn serve_offers(
     }
     if !furnished.is_empty() {
         let done: BTreeSet<&str> = furnished.iter().map(|wait| wait.agent.as_str()).collect();
+        for agent_done in &done {
+            data.wait_claim_ttls.remove(*agent_done);
+        }
         data.waits
             .retain(|wait| !done.contains(wait.agent.as_str()));
     }
@@ -5575,6 +6391,83 @@ fn release_report_with(
     )
 }
 
+std::thread_local! {
+    static CLI_SWEEP_CAPTURE: std::cell::RefCell<Option<Vec<FurnishingFailure>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct SweepFailureCapture;
+
+impl SweepFailureCapture {
+    pub(crate) fn start() -> Self {
+        CLI_SWEEP_CAPTURE.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+        SweepFailureCapture
+    }
+}
+
+impl Drop for SweepFailureCapture {
+    fn drop(&mut self) {
+        CLI_SWEEP_CAPTURE.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+pub(crate) fn clear_captured_sweep_failures() {
+    CLI_SWEEP_CAPTURE.with(|cell| {
+        if let Some(buf) = cell.borrow_mut().as_mut() {
+            buf.clear();
+        }
+    });
+}
+
+pub(crate) fn take_captured_sweep_failures() -> Vec<FurnishingFailure> {
+    CLI_SWEEP_CAPTURE.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_expired_claim_sweep_only(
+    data: &mut Registry,
+    stack: &Path,
+    instant: &str,
+    explicit_instant: Option<&str>,
+    claim_lines: &[ClaimExpiryLine],
+    expired_waits: &[Wait],
+    config: Option<&StackConfig>,
+    lock: &Locked,
+    git: &dyn GitRunner,
+    prober: &dyn PortProber,
+    saver: &dyn Fn(&Path, &Registry) -> Result<()>,
+) -> Result<Vec<FurnishingFailure>> {
+    if claim_lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (furnished, spans, offers, failures) =
+        serve_offers(data, stack, explicit_instant, config, git, prober)?;
+    let published = (|| -> Result<()> {
+        append_claim_expiries(stack, claim_lines)?;
+        append_leavings(stack, instant, "expired", expired_waits, None)?;
+        append_leavings(stack, instant, "furnished", &furnished, Some(&spans))?;
+        lock.verify_current()?;
+        saver(stack, data)?;
+        Ok(())
+    })();
+    if let Err(exc) = published {
+        return Err(rollback_offers(git, stack, &offers, exc));
+    }
+    if !failures.is_empty() {
+        CLI_SWEEP_CAPTURE.with(|cell| {
+            if let Some(buf) = cell.borrow_mut().as_mut() {
+                buf.extend(failures.iter().cloned());
+            }
+        });
+    }
+    Ok(failures)
+}
+
 fn release_report_with_options_and_git(
     stack: &Path,
     agent: &str,
@@ -5596,53 +6489,73 @@ fn release_report_with_options_and_git(
         .map(|cfg| cfg.seed_files.as_slice())
         .unwrap_or(&[]);
     let instant = now_stamp();
+    let claim_lines = sweep_expired_claims_fs(&mut data, &stack, &instant, config.as_ref(), git)?;
     let expired = sweep_expired(&mut data, &instant);
     if let Some(record) = data.claims.get(agent).cloned() {
         let worktree = stack.join(&record.worktree);
         if options.safe {
-            if !worktree_belongs_to_repo(git, &worktree, &repo) {
-                return Err(Error::plain(format!(
-                    "safe release of {agent} refused, worktree at {} is missing or invalid",
-                    worktree.display()
-                )));
-            }
-            let expected_ref = format!("refs/heads/{}", record.branch);
-            let sym = git_result(git, &worktree, &["symbolic-ref", "--quiet", "HEAD"])?;
-            let sym_ref = std::str::from_utf8(trim_line_endings(&sym.stdout_bytes)).ok();
-            if sym.code != 0 || sym_ref != Some(expected_ref.as_str()) {
-                return Err(Error::plain(format!(
-                    "safe release of {agent} refused, worktree at {} is not on branch {}",
-                    worktree.display(),
-                    record.branch
-                )));
-            }
-            let branch_check = git_result(
-                git,
-                &repo,
-                &["rev-parse", "--verify", "--quiet", &expected_ref],
-            )?;
-            if branch_check.code != 0 {
-                return Err(Error::plain(format!(
-                    "safe release of {agent} refused, branch {} does not resolve in {}",
-                    record.branch,
-                    repo.display()
-                )));
-            }
-            if worktree_has_unsaved_changes(git, &stack, &worktree, false, seed_files)? {
-                return Err(Error::plain(format!(
-                    "safe release of {agent} refused, worktree at {} has uncommitted or untracked changes",
-                    worktree.display()
-                )));
-            }
-            if !options.keep_branch {
-                let ahead = commits_ahead_of_base(git, &repo, &base_branch, &record.branch)?;
-                if ahead > 0 {
-                    let noun = if ahead == 1 { "commit" } else { "commits" };
+            let safe_check = (|| -> Result<()> {
+                if !worktree_belongs_to_repo(git, &worktree, &repo) {
                     return Err(Error::plain(format!(
-                        "safe release of {agent} refused, branch {} has {ahead} unmerged {noun} ahead of {base_branch}, pass --keep-branch to preserve the branch",
+                        "safe release of {agent} refused, worktree at {} is missing or invalid",
+                        worktree.display()
+                    )));
+                }
+                let expected_ref = format!("refs/heads/{}", record.branch);
+                let sym = git_result(git, &worktree, &["symbolic-ref", "--quiet", "HEAD"])?;
+                let sym_ref = std::str::from_utf8(trim_line_endings(&sym.stdout_bytes)).ok();
+                if sym.code != 0 || sym_ref != Some(expected_ref.as_str()) {
+                    return Err(Error::plain(format!(
+                        "safe release of {agent} refused, worktree at {} is not on branch {}",
+                        worktree.display(),
                         record.branch
                     )));
                 }
+                let branch_check = git_result(
+                    git,
+                    &repo,
+                    &["rev-parse", "--verify", "--quiet", &expected_ref],
+                )?;
+                if branch_check.code != 0 {
+                    return Err(Error::plain(format!(
+                        "safe release of {agent} refused, branch {} does not resolve in {}",
+                        record.branch,
+                        repo.display()
+                    )));
+                }
+                if worktree_has_unsaved_changes(git, &stack, &worktree, false, seed_files)? {
+                    return Err(Error::plain(format!(
+                        "safe release of {agent} refused, worktree at {} has uncommitted or untracked changes",
+                        worktree.display()
+                    )));
+                }
+                if !options.keep_branch {
+                    let ahead = commits_ahead_of_base(git, &repo, &base_branch, &record.branch)?;
+                    if ahead > 0 {
+                        let noun = if ahead == 1 { "commit" } else { "commits" };
+                        return Err(Error::plain(format!(
+                            "safe release of {agent} refused, branch {} has {ahead} unmerged {noun} ahead of {base_branch}, pass --keep-branch to preserve the branch",
+                            record.branch
+                        )));
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(safe_err) = safe_check {
+                let _ = publish_expired_claim_sweep_only(
+                    &mut data,
+                    &stack,
+                    &instant,
+                    None,
+                    &claim_lines,
+                    &expired,
+                    config.as_ref(),
+                    &lock,
+                    git,
+                    prober,
+                    saver,
+                )?;
+                return Err(safe_err);
             }
         }
         if worktree.exists() {
@@ -5671,8 +6584,9 @@ fn release_report_with_options_and_git(
         };
         data.claims.remove(agent);
         let (furnished, spans, offers, failures) =
-            serve_offers(&mut data, &stack, &instant, config.as_ref(), git, prober)?;
+            serve_offers(&mut data, &stack, None, config.as_ref(), git, prober)?;
         let published = (|| -> Result<()> {
+            append_claim_expiries(&stack, &claim_lines)?;
             append_leavings(&stack, &instant, "expired", &expired, None)?;
             append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
             lock.verify_current()?;
@@ -5690,22 +6604,49 @@ fn release_report_with_options_and_git(
     }
     if let Some(wait) = data.waits.iter().find(|wait| wait.agent == agent).cloned() {
         data.waits.retain(|standing| standing.agent != agent);
-        append_leavings(&stack, &instant, "expired", &expired, None)?;
-        append_leavings(
-            &stack,
-            &instant,
-            "cancelled",
-            std::slice::from_ref(&wait),
-            None,
-        )?;
-        lock.verify_current()?;
-        saver(&stack, &data)?;
+        data.wait_claim_ttls.remove(agent);
+        let (furnished, spans, offers, failures) = if !claim_lines.is_empty() {
+            serve_offers(&mut data, &stack, None, config.as_ref(), git, prober)?
+        } else {
+            (Vec::new(), BTreeMap::new(), Vec::new(), Vec::new())
+        };
+        let published = (|| -> Result<()> {
+            append_claim_expiries(&stack, &claim_lines)?;
+            append_leavings(&stack, &instant, "expired", &expired, None)?;
+            append_leavings(
+                &stack,
+                &instant,
+                "cancelled",
+                std::slice::from_ref(&wait),
+                None,
+            )?;
+            append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
+            lock.verify_current()?;
+            saver(&stack, &data)?;
+            Ok(())
+        })();
+        if let Err(exc) = published {
+            return Err(rollback_offers(git, &stack, &offers, exc));
+        }
         return Ok(ReleaseReport {
             outcome: ReleaseOutcome::Wait(wait),
             branch_kept: false,
-            furnishing_failures: Vec::new(),
+            furnishing_failures: failures,
         });
     }
+    let _ = publish_expired_claim_sweep_only(
+        &mut data,
+        &stack,
+        &instant,
+        None,
+        &claim_lines,
+        &expired,
+        config.as_ref(),
+        &lock,
+        git,
+        prober,
+        saver,
+    )?;
     Err(Error::plain(format!(
         "agent {agent} holds no claim in this stack"
     )))
@@ -5878,13 +6819,119 @@ fn dir_is_empty(path: &Path) -> bool {
 /// Audit stack health under `switchyard.lock` and optionally repair
 /// clean orphan residue when `fix` is true, under obligation SY-29.
 pub fn doctor(stack: &Path, fix: bool) -> Result<DoctorReport> {
-    doctor_with(stack, fix, &ProcessGit)
+    doctor_with_options(
+        stack,
+        DoctorOptions {
+            fix,
+            prune_expired: false,
+        },
+    )
+    .map(|outcome| outcome.report)
 }
 
-fn doctor_with(stack: &Path, fix: bool, git: &dyn GitRunner) -> Result<DoctorReport> {
+/// Audit stack health with optional `--fix` and `--prune-expired`
+/// actions, under obligations SY-29 and SY-32.
+pub fn doctor_with_options(stack: &Path, options: DoctorOptions) -> Result<DoctorOutcome> {
+    doctor_with(stack, options, &ProcessGit, &LoopbackProber, &save_registry)
+}
+
+fn inspect_or_prune_expired_dir(
+    stack: &Path,
+    prune_expired: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let expired_root = stack.join(EXPIRED_DIR_NAME);
+    match expired_root.symlink_metadata() {
+        Err(exc) if exc.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(exc) => {
+            return Err(Error::plain(format!(
+                "expired quarantine path at {} cannot be inspected, {exc}",
+                expired_root.display()
+            )));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(Error::plain(format!(
+                    "expired quarantine path at {} is not a real directory",
+                    expired_root.display()
+                )));
+            }
+        }
+    }
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(&expired_root)
+        .map_err(|exc| {
+            Error::plain(format!(
+                "expired quarantine directory at {} cannot be read, {exc}",
+                expired_root.display()
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|exc| {
+            Error::plain(format!(
+                "expired quarantine directory at {} cannot be read, {exc}",
+                expired_root.display()
+            ))
+        })?;
+    entries.sort_by_key(|entry| entry.file_name());
+    if !prune_expired {
+        let quarantined = entries
+            .into_iter()
+            .map(|entry| format!("{EXPIRED_DIR_NAME}/{}", entry.file_name().to_string_lossy()))
+            .collect();
+        return Ok((quarantined, Vec::new()));
+    }
+    let mut pruned = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = entry.path();
+        let meta = path.symlink_metadata().map_err(|exc| {
+            Error::plain(format!(
+                "quarantined entry at {} cannot be inspected, {exc}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            fs::remove_dir_all(&path).map_err(|exc| {
+                Error::plain(format!(
+                    "quarantined directory at {} cannot be removed, {exc}",
+                    path.display()
+                ))
+            })?;
+        } else {
+            fs::remove_file(&path).map_err(|exc| {
+                Error::plain(format!(
+                    "quarantined entry at {} cannot be removed, {exc}",
+                    path.display()
+                ))
+            })?;
+        }
+        pruned.push(format!(
+            "{EXPIRED_DIR_NAME}/{}",
+            entry.file_name().to_string_lossy()
+        ));
+    }
+    fs::remove_dir(&expired_root).map_err(|exc| {
+        Error::plain(format!(
+            "expired quarantine directory at {} cannot be removed, {exc}",
+            expired_root.display()
+        ))
+    })?;
+    if let Ok(stack_handle) = fs::File::open(stack) {
+        let _ = stack_handle.sync_all();
+    }
+    Ok((Vec::new(), pruned))
+}
+
+fn doctor_with(
+    stack: &Path,
+    options: DoctorOptions,
+    git: &dyn GitRunner,
+    prober: &dyn PortProber,
+    saver: &dyn Fn(&Path, &Registry) -> Result<()>,
+) -> Result<DoctorOutcome> {
+    let fix = options.fix;
+    let mutating = options.fix || options.prune_expired;
     let stack = resolve_path(stack);
-    let lock = locked_for_doctor(&stack, fix)?;
-    let data = load_registry(&stack)?;
+    let lock = locked_for_doctor(&stack, mutating)?;
+    let mut data = load_registry(&stack)?;
     let config = load_config(&stack)?;
     verify_own_repo(git, &stack)?;
     let repo = stack.join(REPO_NAME);
@@ -5898,9 +6945,40 @@ fn doctor_with(stack: &Path, fix: bool, git: &dyn GitRunner) -> Result<DoctorRep
             repo.display()
         )));
     }
-    if fix {
+    let mut furnishing_failures = Vec::new();
+    let mut pruned_expired = Vec::new();
+    if mutating {
         if let Some(held) = &lock {
             held.verify_current()?;
+            if options.prune_expired {
+                let (_, pruned) = inspect_or_prune_expired_dir(&stack, true)?;
+                pruned_expired = pruned;
+            }
+            if fix {
+                let instant = now_stamp();
+                let claim_lines =
+                    sweep_expired_claims_fs(&mut data, &stack, &instant, config.as_ref(), git)?;
+                let expired_waits = sweep_expired(&mut data, &instant);
+                if !claim_lines.is_empty() {
+                    furnishing_failures = publish_expired_claim_sweep_only(
+                        &mut data,
+                        &stack,
+                        &instant,
+                        None,
+                        &claim_lines,
+                        &expired_waits,
+                        config.as_ref(),
+                        held,
+                        git,
+                        prober,
+                        saver,
+                    )?;
+                } else if !expired_waits.is_empty() {
+                    append_leavings(&stack, &instant, "expired", &expired_waits, None)?;
+                    held.verify_current()?;
+                    saver(&stack, &data)?;
+                }
+            }
         }
     }
 
@@ -6195,15 +7273,366 @@ fn doctor_with(stack: &Path, fix: bool, git: &dyn GitRunner) -> Result<DoctorRep
         });
     }
 
+    let (quarantined_worktrees, _) = inspect_or_prune_expired_dir(&stack, false)?;
+
     let _ = &lock;
     let fixed_count = issues.iter().filter(|issue| issue.fixed).count();
     let ok = issues.iter().all(|issue| issue.fixed);
-    Ok(DoctorReport {
-        ok,
-        fixed: fixed_count,
-        issues,
-        kept_branches,
+    Ok(DoctorOutcome {
+        report: DoctorReport {
+            ok,
+            fixed: fixed_count,
+            issues,
+            kept_branches,
+            quarantined_worktrees,
+            pruned_expired,
+        },
+        furnishing_failures,
     })
+}
+
+/// Renew a standing claim's lease to `now + ttl_seconds`, sweeping
+/// expired claims and waits first, under obligation SY-32.
+pub fn renew_claim(stack: &Path, agent: &str, ttl_seconds: i64) -> Result<RenewReport> {
+    renew_claim_with(
+        stack,
+        agent,
+        ttl_seconds,
+        None,
+        &ProcessGit,
+        &LoopbackProber,
+        &save_registry,
+    )
+}
+
+/// Renew a standing claim's lease at a caller-supplied operation
+/// instant (test seam mirroring `SY-22` instant pinning).
+pub fn renew_claim_at(
+    stack: &Path,
+    agent: &str,
+    ttl_seconds: i64,
+    instant: &str,
+) -> Result<RenewReport> {
+    renew_claim_with(
+        stack,
+        agent,
+        ttl_seconds,
+        Some(instant),
+        &ProcessGit,
+        &LoopbackProber,
+        &save_registry,
+    )
+}
+
+fn renew_claim_with(
+    stack: &Path,
+    agent: &str,
+    ttl_seconds: i64,
+    explicit_instant: Option<&str>,
+    git: &dyn GitRunner,
+    prober: &dyn PortProber,
+    saver: &dyn Fn(&Path, &Registry) -> Result<()>,
+) -> Result<RenewReport> {
+    let stack = resolve_path(stack);
+    validate_agent_name(agent)?;
+    validate_required_ttl(ttl_seconds)?;
+    let (lock, mut data, config) = claim_prologue(&stack, git)?;
+    let instant = match explicit_instant {
+        Some(stamp) => {
+            if !is_valid_timestamp(stamp) {
+                return Err(Error::plain(format!(
+                    "invalid operation instant {}",
+                    py_repr(stamp)
+                )));
+            }
+            stamp.to_string()
+        }
+        None => now_stamp(),
+    };
+    let just_expired = data
+        .claims
+        .get(agent)
+        .is_some_and(|rec| claim_expired(rec, &instant));
+    let claim_lines = sweep_expired_claims_fs(&mut data, &stack, &instant, config.as_ref(), git)?;
+    let expired_waits = sweep_expired(&mut data, &instant);
+    let failures = if !claim_lines.is_empty() {
+        publish_expired_claim_sweep_only(
+            &mut data,
+            &stack,
+            &instant,
+            explicit_instant,
+            &claim_lines,
+            &expired_waits,
+            config.as_ref(),
+            &lock,
+            git,
+            prober,
+            saver,
+        )?
+    } else {
+        Vec::new()
+    };
+    let Some(existing) = data.claims.get(agent).cloned() else {
+        if just_expired {
+            return Err(Error::plain(format!(
+                "agent {agent} holds no claim in this stack, its lease already expired"
+            )));
+        }
+        return Err(Error::plain(format!(
+            "agent {agent} holds no claim in this stack"
+        )));
+    };
+    let expires_at = add_seconds_to_stamp(&instant, ttl_seconds)?;
+    if stamp_micros(&expires_at) < stamp_micros(&existing.claimed_at) {
+        return Err(Error::plain(format!(
+            "cannot renew claim for {agent}, computed expires_at {expires_at} stands earlier than claimed_at {}",
+            existing.claimed_at
+        )));
+    }
+    let mut updated = existing;
+    updated.expires_at = Some(expires_at.clone());
+    data.claims.insert(agent.to_string(), updated.clone());
+    if claim_lines.is_empty() {
+        append_leavings(&stack, &instant, "expired", &expired_waits, None)?;
+    }
+    lock.verify_current()?;
+    saver(&stack, &data)?;
+    Ok(RenewReport {
+        agent: agent.to_string(),
+        expires_at,
+        record: updated,
+        furnishing_failures: failures,
+    })
+}
+
+/// Inspect one agent's status read-only without sweeping expired
+/// claims or waits, under obligation SY-34.
+pub fn agent_status(stack: &Path, agent: &str) -> Result<AgentStatus> {
+    agent_status_with(stack, agent, &ProcessGit)
+}
+
+fn agent_status_with(stack: &Path, agent: &str, git: &dyn GitRunner) -> Result<AgentStatus> {
+    let stack = resolve_path(stack);
+    validate_agent_name(agent)?;
+    let lock = locked_for_doctor(&stack, false)?;
+    let data = load_registry(&stack)?;
+    let config = load_config(&stack)?;
+    verify_own_repo(git, &stack)?;
+    let repo = stack.join(REPO_NAME);
+    require_committed_head(git, &repo)?;
+    let base_branch = effective_base_branch(config.as_ref());
+    let seed_files = config
+        .as_ref()
+        .map(|cfg| cfg.seed_files.as_slice())
+        .unwrap_or(&[]);
+
+    if let Some(record) = data.claims.get(agent).cloned() {
+        let base_ref = format!("refs/heads/{base_branch}");
+        let claim_ref = format!("refs/heads/{}", record.branch);
+        let base_ok =
+            git_result(git, &repo, &["rev-parse", "--verify", "--quiet", &base_ref])?.code == 0;
+        let claim_ok = git_result(
+            git,
+            &repo,
+            &["rev-parse", "--verify", "--quiet", &claim_ref],
+        )?
+        .code
+            == 0;
+        let ahead_commits = if base_ok && claim_ok {
+            Some(commits_ahead_of_base(
+                git,
+                &repo,
+                base_branch,
+                &record.branch,
+            )?)
+        } else {
+            None
+        };
+        let worktree = stack.join(&record.worktree);
+        let dirty = if !worktree_belongs_to_repo(git, &worktree, &repo) {
+            None
+        } else {
+            let sym = git_result(git, &worktree, &["symbolic-ref", "--quiet", "HEAD"])?;
+            let sym_ref = std::str::from_utf8(trim_line_endings(&sym.stdout_bytes)).ok();
+            if sym.code != 0 || sym_ref != Some(claim_ref.as_str()) || !claim_ok {
+                Some(true)
+            } else {
+                Some(worktree_has_unsaved_changes(
+                    git, &stack, &worktree, false, seed_files,
+                )?)
+            }
+        };
+        let _ = &lock;
+        return Ok(AgentStatus {
+            agent: agent.to_string(),
+            status: StatusKind::Claimed,
+            record: Some(record),
+            wait: None,
+            dirty,
+            ahead_commits,
+        });
+    }
+    if let Some(wait) = data.waits.iter().find(|w| w.agent == agent).cloned() {
+        let _ = &lock;
+        return Ok(AgentStatus {
+            agent: agent.to_string(),
+            status: StatusKind::Waiting,
+            record: None,
+            wait: Some(wait),
+            dirty: None,
+            ahead_commits: None,
+        });
+    }
+    let _ = &lock;
+    Ok(AgentStatus {
+        agent: agent.to_string(),
+        status: StatusKind::Absent,
+        record: None,
+        wait: None,
+        dirty: None,
+        ahead_commits: None,
+    })
+}
+
+/// Cancel a pending wait for `agent` under `switchyard.lock` while
+/// leaving any already-furnished live claim and worktree untouched,
+/// under obligation SY-33.
+pub fn cancel_wait_only(stack: &Path, agent: &str) -> Result<CancelWaitOutcome> {
+    let (step, _) = poll_wait_step(stack, agent, true)?;
+    Ok(match step {
+        PollWaitStep::Claimed(record) => CancelWaitOutcome::Claimed(record),
+        PollWaitStep::Cancelled(wait) => CancelWaitOutcome::Cancelled(wait),
+        PollWaitStep::Gone => CancelWaitOutcome::Absent,
+        PollWaitStep::StillWaiting => {
+            unreachable!("interrupted poll_wait_step never stays waiting")
+        }
+    })
+}
+
+/// Execute one under-lock wakeup step of a blocking wait (`--wait --block`),
+/// checking first whether `agent` already stands in `claims`, sweeping
+/// expired claims and waits, and cancelling a pending wait when
+/// `interrupted` is true, under obligation SY-33.
+pub fn poll_wait_step(
+    stack: &Path,
+    agent: &str,
+    interrupted: bool,
+) -> Result<(PollWaitStep, Vec<FurnishingFailure>)> {
+    poll_wait_step_with(
+        stack,
+        agent,
+        interrupted,
+        None,
+        &ProcessGit,
+        &LoopbackProber,
+        &save_registry,
+    )
+}
+
+fn poll_wait_step_with(
+    stack: &Path,
+    agent: &str,
+    interrupted: bool,
+    explicit_instant: Option<&str>,
+    git: &dyn GitRunner,
+    prober: &dyn PortProber,
+    saver: &dyn Fn(&Path, &Registry) -> Result<()>,
+) -> Result<(PollWaitStep, Vec<FurnishingFailure>)> {
+    let stack = resolve_path(stack);
+    validate_agent_name(agent)?;
+    let (lock, mut data, config) = claim_prologue(&stack, git)?;
+    if let Some(record) = data.claims.get(agent).cloned() {
+        return Ok((PollWaitStep::Claimed(record), Vec::new()));
+    }
+    let instant = match explicit_instant {
+        Some(stamp) => stamp.to_string(),
+        None => now_stamp(),
+    };
+    let claim_lines = sweep_expired_claims_fs(&mut data, &stack, &instant, config.as_ref(), git)?;
+    let expired_waits = sweep_expired(&mut data, &instant);
+    let (furnished, spans, offers, failures) = if !claim_lines.is_empty() {
+        serve_offers(
+            &mut data,
+            &stack,
+            explicit_instant,
+            config.as_ref(),
+            git,
+            prober,
+        )?
+    } else {
+        (Vec::new(), BTreeMap::new(), Vec::new(), Vec::new())
+    };
+    if let Some(record) = data.claims.get(agent).cloned() {
+        let published = (|| -> Result<()> {
+            append_claim_expiries(&stack, &claim_lines)?;
+            append_leavings(&stack, &instant, "expired", &expired_waits, None)?;
+            append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
+            lock.verify_current()?;
+            saver(&stack, &data)?;
+            Ok(())
+        })();
+        if let Err(exc) = published {
+            return Err(rollback_offers(git, &stack, &offers, exc));
+        }
+        return Ok((PollWaitStep::Claimed(record), failures));
+    }
+    if interrupted {
+        if let Some(wait) = data.waits.iter().find(|w| w.agent == agent).cloned() {
+            data.waits.retain(|w| w.agent != agent);
+            data.wait_claim_ttls.remove(agent);
+            let published = (|| -> Result<()> {
+                append_claim_expiries(&stack, &claim_lines)?;
+                append_leavings(&stack, &instant, "expired", &expired_waits, None)?;
+                append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
+                append_leavings(
+                    &stack,
+                    &instant,
+                    "cancelled",
+                    std::slice::from_ref(&wait),
+                    None,
+                )?;
+                lock.verify_current()?;
+                saver(&stack, &data)?;
+                Ok(())
+            })();
+            if let Err(exc) = published {
+                return Err(rollback_offers(git, &stack, &offers, exc));
+            }
+            return Ok((PollWaitStep::Cancelled(wait), failures));
+        }
+        if !claim_lines.is_empty() || !expired_waits.is_empty() {
+            let published = (|| -> Result<()> {
+                append_claim_expiries(&stack, &claim_lines)?;
+                append_leavings(&stack, &instant, "expired", &expired_waits, None)?;
+                append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
+                lock.verify_current()?;
+                saver(&stack, &data)?;
+                Ok(())
+            })();
+            if let Err(exc) = published {
+                return Err(rollback_offers(git, &stack, &offers, exc));
+            }
+        }
+        return Ok((PollWaitStep::Gone, failures));
+    }
+    if !claim_lines.is_empty() || !expired_waits.is_empty() {
+        let published = (|| -> Result<()> {
+            append_claim_expiries(&stack, &claim_lines)?;
+            append_leavings(&stack, &instant, "expired", &expired_waits, None)?;
+            append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
+            lock.verify_current()?;
+            saver(&stack, &data)?;
+            Ok(())
+        })();
+        if let Err(exc) = published {
+            return Err(rollback_offers(git, &stack, &offers, exc));
+        }
+    }
+    if data.waits.iter().any(|w| w.agent == agent) {
+        Ok((PollWaitStep::StillWaiting, failures))
+    } else {
+        Ok((PollWaitStep::Gone, failures))
+    }
 }
 
 /// The standing waits in offer order, derived only from the
@@ -7215,6 +8644,26 @@ pub fn claim_profile_with_options(
     claim_profile_with_prober(stack, agent, profile, options, &LoopbackProber)
 }
 
+/// Allocate a profiled claim with per-call `probe_ports` and lease
+/// `ttl` options, returning any `SY-25` furnishing failures from a
+/// lazy expired-claim sweep alongside the allocated `Record`.
+pub fn claim_profile_with_call_options(
+    stack: &Path,
+    agent: &str,
+    profile: Profile,
+    options: ClaimCallOptions,
+) -> Result<(Record, Vec<FurnishingFailure>)> {
+    claim_profile_with_call_full(
+        stack,
+        agent,
+        profile,
+        options,
+        &ProcessGit,
+        &LoopbackProber,
+        &save_registry,
+    )
+}
+
 /// Allocate a profiled claim with an explicit `PortProber` seam, under
 /// obligation SY-30.
 pub fn claim_profile_with_prober(
@@ -7262,16 +8711,40 @@ fn claim_profile_with_full(
     prober: &dyn PortProber,
     saver: &dyn Fn(&Path, &Registry) -> Result<()>,
 ) -> Result<Record> {
+    claim_profile_with_call_full(stack, agent, profile, options.into(), git, prober, saver)
+        .map(|(rec, _)| rec)
+}
+
+fn claim_profile_with_call_full(
+    stack: &Path,
+    agent: &str,
+    profile: Profile,
+    options: ClaimCallOptions,
+    git: &dyn GitRunner,
+    prober: &dyn PortProber,
+    saver: &dyn Fn(&Path, &Registry) -> Result<()>,
+) -> Result<(Record, Vec<FurnishingFailure>)> {
     let stack = resolve_path(stack);
     validate_agent_name(agent)?;
+    validate_ttl(options.ttl)?;
     let (lock, mut data, config) = claim_prologue(&stack, git)?;
     let instant = now_stamp();
-    let expired = sweep_expired(&mut data, &instant);
+    let (expired, failures) = sweep_claims_and_waits_for_claim(
+        &mut data,
+        &stack,
+        &instant,
+        config.as_ref(),
+        &lock,
+        git,
+        prober,
+        saver,
+    )?;
     refuse_standing_position(&data, agent)?;
-    allocate_locked(AllocParts {
+    let record = allocate_locked(AllocParts {
         stack: &stack,
         agent,
         draw: profile.draw(),
+        ttl: options.ttl,
         config: config.as_ref(),
         probe_ports: options.probe_ports,
         preselected_span: None,
@@ -7283,7 +8756,8 @@ fn claim_profile_with_full(
         routing: None,
         expired,
         instant,
-    })
+    })?;
+    Ok((record, failures))
 }
 
 /// Allocate a claim whose profile a model settles from a job
@@ -7328,6 +8802,30 @@ pub fn claim_routed_with_options(
     options: ClaimOptions,
 ) -> Result<Record> {
     claim_routed_with_full(
+        stack,
+        agent,
+        description,
+        default_profile,
+        transport,
+        options,
+        &ProcessGit,
+        &LoopbackProber,
+        &save_registry,
+    )
+}
+
+/// Allocate a routed claim with per-call `probe_ports` and lease
+/// `ttl` options, returning any `SY-25` furnishing failures from a
+/// lazy expired-claim sweep alongside the allocated `Record`.
+pub fn claim_routed_with_call_options(
+    stack: &Path,
+    agent: &str,
+    description: &str,
+    default_profile: Profile,
+    transport: Option<&dyn JudgeTransport>,
+    options: ClaimCallOptions,
+) -> Result<(Record, Vec<FurnishingFailure>)> {
+    claim_routed_with_call_full(
         stack,
         agent,
         description,
@@ -7401,14 +8899,64 @@ fn claim_routed_with_full(
     prober: &dyn PortProber,
     saver: &dyn Fn(&Path, &Registry) -> Result<()>,
 ) -> Result<Record> {
+    claim_routed_with_call_full(
+        stack,
+        agent,
+        description,
+        default_profile,
+        transport,
+        options.into(),
+        git,
+        prober,
+        saver,
+    )
+    .map(|(rec, _)| rec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_routed_with_call_full(
+    stack: &Path,
+    agent: &str,
+    description: &str,
+    default_profile: Profile,
+    transport: Option<&dyn JudgeTransport>,
+    options: ClaimCallOptions,
+    git: &dyn GitRunner,
+    prober: &dyn PortProber,
+    saver: &dyn Fn(&Path, &Registry) -> Result<()>,
+) -> Result<(Record, Vec<FurnishingFailure>)> {
     let stack = resolve_path(stack);
     validate_agent_name(agent)?;
+    validate_ttl(options.ttl)?;
     let model = transport.map(|_| ROUTING_MODEL.to_string());
+    let mut all_failures = Vec::new();
     {
         let (lock, mut data, config) = claim_prologue(&stack, git)?;
-        let _ = sweep_expired(&mut data, &now_stamp());
-        refuse_standing_position(&data, agent)?;
+        let phase_instant = now_stamp();
+        let non_expired_standing = data
+            .claims
+            .get(agent)
+            .is_some_and(|rec| !claim_expired(rec, &phase_instant))
+            || data
+                .waits
+                .iter()
+                .any(|w| w.agent == agent && !wait_expired(w, &phase_instant));
+        if non_expired_standing && validate_description(description).is_err() {
+            return Err(standing_claim_error(agent));
+        }
         validate_description(description)?;
+        let (_, failures_p1) = sweep_claims_and_waits_for_claim(
+            &mut data,
+            &stack,
+            &phase_instant,
+            config.as_ref(),
+            &lock,
+            git,
+            prober,
+            saver,
+        )?;
+        all_failures.extend(failures_p1);
+        refuse_standing_position(&data, agent)?;
         let effective_probe =
             options.probe_ports || config.as_ref().is_some_and(|cfg| cfg.probe_ports);
         let any_unprobed = PROFILES
@@ -7465,7 +9013,17 @@ fn claim_routed_with_full(
         return Err(exc);
     }
     let instant = now_stamp();
-    let expired = sweep_expired(&mut data, &instant);
+    let (expired, failures_p3) = sweep_claims_and_waits_for_claim(
+        &mut data,
+        &stack,
+        &instant,
+        config.as_ref(),
+        &lock,
+        git,
+        prober,
+        saver,
+    )?;
+    all_failures.extend(failures_p3);
     if data.claims.contains_key(agent) || data.waits.iter().any(|wait| wait.agent == agent) {
         refuse_after_consultation(
             &stack,
@@ -7514,10 +9072,11 @@ fn claim_routed_with_full(
     line.confidence = confidence;
     line.fallback = fallback;
     line.allocated = Some(settled.name().to_string());
-    allocate_locked(AllocParts {
+    let record = allocate_locked(AllocParts {
         stack: &stack,
         agent,
         draw: settled.draw(),
+        ttl: options.ttl,
         config: config.as_ref(),
         probe_ports: options.probe_ports,
         preselected_span: Some(span),
@@ -7529,7 +9088,8 @@ fn claim_routed_with_full(
         routing: Some(&line),
         expired,
         instant,
-    })
+    })?;
+    Ok((record, all_failures))
 }
 
 /// What a waiting claim did, of obligation SY-17. A waiting
@@ -7572,6 +9132,20 @@ pub fn claim_waiting_with_options(
     transport: Option<&dyn JudgeTransport>,
     options: ClaimOptions,
 ) -> Result<ClaimOutcome> {
+    claim_waiting_with_call_options(stack, agent, wait_for, transport, options.into())
+        .map(|(out, _)| out)
+}
+
+/// Allocate a plain waiting claim with per-call `probe_ports` and
+/// lease `ttl` options, returning any `SY-25` furnishing failures
+/// from lazy expired-claim sweeps alongside `ClaimOutcome`.
+pub fn claim_waiting_with_call_options(
+    stack: &Path,
+    agent: &str,
+    wait_for: Option<i64>,
+    transport: Option<&dyn JudgeTransport>,
+    options: ClaimCallOptions,
+) -> Result<(ClaimOutcome, Vec<FurnishingFailure>)> {
     claim_waiting_core(
         stack,
         agent,
@@ -7603,11 +9177,12 @@ fn claim_waiting_with(
         None,
         wait_for,
         transport,
-        ClaimOptions::default(),
+        ClaimCallOptions::default(),
         git,
         &LoopbackProber,
         saver,
     )
+    .map(|(out, _)| out)
 }
 
 /// Allocate a claim under a named declared profile that waits
@@ -7640,6 +9215,28 @@ pub fn claim_profile_waiting_with_options(
     transport: Option<&dyn JudgeTransport>,
     options: ClaimOptions,
 ) -> Result<ClaimOutcome> {
+    claim_profile_waiting_with_call_options(
+        stack,
+        agent,
+        profile,
+        wait_for,
+        transport,
+        options.into(),
+    )
+    .map(|(out, _)| out)
+}
+
+/// Allocate a profiled waiting claim with per-call `probe_ports` and
+/// lease `ttl` options, returning any `SY-25` furnishing failures
+/// from lazy expired-claim sweeps alongside `ClaimOutcome`.
+pub fn claim_profile_waiting_with_call_options(
+    stack: &Path,
+    agent: &str,
+    profile: Profile,
+    wait_for: Option<i64>,
+    transport: Option<&dyn JudgeTransport>,
+    options: ClaimCallOptions,
+) -> Result<(ClaimOutcome, Vec<FurnishingFailure>)> {
     claim_waiting_core(
         stack,
         agent,
@@ -7673,11 +9270,12 @@ fn claim_profile_waiting_with(
         None,
         wait_for,
         transport,
-        ClaimOptions::default(),
+        ClaimCallOptions::default(),
         git,
         &LoopbackProber,
         saver,
     )
+    .map(|(out, _)| out)
 }
 
 /// The waiting envelope of obligation SY-19 for a claim whose
@@ -7695,25 +9293,30 @@ fn claim_waiting_core(
     description: Option<&str>,
     wait_for: Option<i64>,
     transport: Option<&dyn JudgeTransport>,
-    options: ClaimOptions,
+    options: ClaimCallOptions,
     git: &dyn GitRunner,
     prober: &dyn PortProber,
     saver: &dyn Fn(&Path, &Registry) -> Result<()>,
-) -> Result<ClaimOutcome> {
+) -> Result<(ClaimOutcome, Vec<FurnishingFailure>)> {
     let stack = resolve_path(stack);
     validate_agent_name(agent)?;
     validate_wait_bound(wait_for)?;
-    let snapshot = match waiting_phase(
+    validate_ttl(options.ttl)?;
+    let mut all_failures = Vec::new();
+    let (phase1, f1) = waiting_phase(
         &stack,
         agent,
         draw,
+        options.ttl,
         None,
         options.probe_ports,
         git,
         prober,
         saver,
-    )? {
-        WaitingPhase::Allocated(record) => return Ok(ClaimOutcome::Claim(record)),
+    )?;
+    all_failures.extend(f1);
+    let snapshot = match phase1 {
+        WaitingPhase::Allocated(record) => return Ok((ClaimOutcome::Claim(record), all_failures)),
         WaitingPhase::Standing(standing) => {
             (standing.data.waits.clone(), free_runs(&standing.data))
         }
@@ -7727,23 +9330,35 @@ fn claim_waiting_core(
         description,
     );
     let outcome = settle_score(transport, &request);
-    let standing = match waiting_phase(
+    let (phase3, f3) = waiting_phase(
         &stack,
         agent,
         draw,
+        options.ttl,
         None,
         options.probe_ports,
         git,
         prober,
         saver,
-    )? {
-        WaitingPhase::Allocated(record) => return Ok(ClaimOutcome::Claim(record)),
+    )?;
+    all_failures.extend(f3);
+    let standing = match phase3 {
+        WaitingPhase::Allocated(record) => return Ok((ClaimOutcome::Claim(record), all_failures)),
         WaitingPhase::Standing(standing) => standing,
     };
     let wait = record_wait(
-        &stack, standing, agent, settled, wait_for, &request, outcome, None, saver,
+        &stack,
+        standing,
+        agent,
+        settled,
+        wait_for,
+        options.ttl,
+        &request,
+        outcome,
+        None,
+        saver,
     )?;
-    Ok(ClaimOutcome::Wait(wait))
+    Ok((ClaimOutcome::Wait(wait), all_failures))
 }
 
 /// The registry as one under-lock phase of a waiting envelope
@@ -7799,12 +9414,13 @@ fn waiting_phase(
     stack: &Path,
     agent: &str,
     draw: i64,
+    ttl: Option<i64>,
     routed: Option<&RoutedContext<'_>>,
     probe_ports: bool,
     git: &dyn GitRunner,
     prober: &dyn PortProber,
     saver: &dyn Fn(&Path, &Registry) -> Result<()>,
-) -> Result<WaitingPhase> {
+) -> Result<(WaitingPhase, Vec<FurnishingFailure>)> {
     let lock = locked(stack)?;
     let mut data = match load_registry(stack) {
         Ok(data) => data,
@@ -7841,7 +9457,16 @@ fn waiting_phase(
         return Err(exc);
     }
     let instant = now_stamp();
-    let expired = sweep_expired(&mut data, &instant);
+    let (expired, failures) = sweep_claims_and_waits_for_claim(
+        &mut data,
+        stack,
+        &instant,
+        config.as_ref(),
+        &lock,
+        git,
+        prober,
+        saver,
+    )?;
     if let Err(exc) = refuse_standing_position(&data, agent) {
         if let Some(routed) = routed {
             refuse_after_consultation(
@@ -7882,6 +9507,7 @@ fn waiting_phase(
             stack,
             agent,
             draw,
+            ttl,
             config: config.as_ref(),
             probe_ports,
             preselected_span: Some(span),
@@ -7894,24 +9520,21 @@ fn waiting_phase(
             expired,
             instant,
         })?;
-        return Ok(WaitingPhase::Allocated(record));
+        return Ok((WaitingPhase::Allocated(record), failures));
     }
-    Ok(WaitingPhase::Standing(WaitingStanding {
-        lock,
-        data,
-        instant,
-        expired,
-    }))
+    Ok((
+        WaitingPhase::Standing(WaitingStanding {
+            lock,
+            data,
+            instant,
+            expired,
+        }),
+        failures,
+    ))
 }
 
 /// Record one wait against the standing registry a waiting
-/// phase left, the tail both waiting paths end in. The wait is
-/// built from the phase's instant and the scoring outcome, its
-/// queue line is appended with the digest of the exact scoring
-/// request, the leavings of the phase's sweep are appended, and
-/// the routed path's queued routing line is appended where one
-/// stands, in the landed order, before the wait is pushed and
-/// the registry published under the phase's lock.
+/// phase left, the tail both waiting paths end in.
 #[allow(clippy::too_many_arguments)]
 fn record_wait(
     stack: &Path,
@@ -7919,6 +9542,7 @@ fn record_wait(
     agent: &str,
     profile: &str,
     wait_for: Option<i64>,
+    ttl: Option<i64>,
     request: &str,
     outcome: ScoreOutcome,
     queued_line: Option<RoutingLine>,
@@ -7949,6 +9573,12 @@ fn record_wait(
         line.append(stack)?;
     }
     data.waits.push(wait.clone());
+    if let Some(seconds) = ttl {
+        data.wait_claim_ttls
+            .insert(agent.to_string(), seconds as u64);
+    } else {
+        data.wait_claim_ttls.remove(agent);
+    }
     lock.verify_current()?;
     saver(stack, &data)?;
     Ok(wait)
@@ -7997,7 +9627,32 @@ pub fn claim_routed_waiting_with_options(
     transport: Option<&dyn JudgeTransport>,
     options: ClaimOptions,
 ) -> Result<ClaimOutcome> {
-    claim_routed_waiting_with_full(
+    claim_routed_waiting_with_call_options(
+        stack,
+        agent,
+        description,
+        default_profile,
+        wait_for,
+        transport,
+        options.into(),
+    )
+    .map(|(out, _)| out)
+}
+
+/// Allocate a routed waiting claim with per-call `probe_ports` and
+/// lease `ttl` options, returning any `SY-25` furnishing failures
+/// from lazy expired-claim sweeps alongside `ClaimOutcome`.
+#[allow(clippy::too_many_arguments)]
+pub fn claim_routed_waiting_with_call_options(
+    stack: &Path,
+    agent: &str,
+    description: &str,
+    default_profile: Profile,
+    wait_for: Option<i64>,
+    transport: Option<&dyn JudgeTransport>,
+    options: ClaimCallOptions,
+) -> Result<(ClaimOutcome, Vec<FurnishingFailure>)> {
+    claim_routed_waiting_with_call_full(
         stack,
         agent,
         description,
@@ -8022,44 +9677,68 @@ fn claim_routed_waiting_with(
     git: &dyn GitRunner,
     saver: &dyn Fn(&Path, &Registry) -> Result<()>,
 ) -> Result<ClaimOutcome> {
-    claim_routed_waiting_with_full(
+    claim_routed_waiting_with_call_full(
         stack,
         agent,
         description,
         default_profile,
         wait_for,
         transport,
-        ClaimOptions::default(),
+        ClaimCallOptions::default(),
         git,
         &LoopbackProber,
         saver,
     )
+    .map(|(out, _)| out)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn claim_routed_waiting_with_full(
+fn claim_routed_waiting_with_call_full(
     stack: &Path,
     agent: &str,
     description: &str,
     default_profile: Profile,
     wait_for: Option<i64>,
     transport: Option<&dyn JudgeTransport>,
-    options: ClaimOptions,
+    options: ClaimCallOptions,
     git: &dyn GitRunner,
     prober: &dyn PortProber,
     saver: &dyn Fn(&Path, &Registry) -> Result<()>,
-) -> Result<ClaimOutcome> {
+) -> Result<(ClaimOutcome, Vec<FurnishingFailure>)> {
     let stack = resolve_path(stack);
     validate_agent_name(agent)?;
     validate_wait_bound(wait_for)?;
+    validate_ttl(options.ttl)?;
     let model = transport.map(|_| ROUTING_MODEL.to_string());
+    let mut all_failures = Vec::new();
     let mut pre_settled: Option<Profile> = None;
     {
-        let (_lock, mut data, config) = claim_prologue(&stack, git)?;
+        let (lock, mut data, config) = claim_prologue(&stack, git)?;
         let instant = now_stamp();
-        let _ = sweep_expired(&mut data, &instant);
-        refuse_standing_position(&data, agent)?;
+        let non_expired_standing = data
+            .claims
+            .get(agent)
+            .is_some_and(|rec| !claim_expired(rec, &instant))
+            || data
+                .waits
+                .iter()
+                .any(|w| w.agent == agent && !wait_expired(w, &instant));
+        if non_expired_standing && validate_description(description).is_err() {
+            return Err(standing_claim_error(agent));
+        }
         validate_description(description)?;
+        let (_, failures_p1) = sweep_claims_and_waits_for_claim(
+            &mut data,
+            &stack,
+            &instant,
+            config.as_ref(),
+            &lock,
+            git,
+            prober,
+            saver,
+        )?;
+        all_failures.extend(failures_p1);
+        refuse_standing_position(&data, agent)?;
         refuse_queue_full(&data)?;
         let effective_probe =
             options.probe_ports || config.as_ref().is_some_and(|cfg| cfg.probe_ports);
@@ -8082,25 +9761,20 @@ fn claim_routed_waiting_with_full(
         confidence,
         fallback,
     };
-    // The allocation check of the envelope, made under the lock
-    // again now the routing consultation has settled the draw. A
-    // settled draw that stands free allocates from this point
-    // exactly as the same claim allocates without the wait
-    // option, and no scoring consultation is spent on a claim
-    // that does not wait, exactly as SY-17 and SY-20 stand. The
-    // snapshot the scoring request is built from is taken here,
-    // from the registry as it stands at this check.
-    let snapshot = match waiting_phase(
+    let (phase_post_route, failures_p2) = waiting_phase(
         &stack,
         agent,
         settled.draw(),
+        options.ttl,
         Some(&routed),
         options.probe_ports,
         git,
         prober,
         saver,
-    )? {
-        WaitingPhase::Allocated(record) => return Ok(ClaimOutcome::Claim(record)),
+    )?;
+    all_failures.extend(failures_p2);
+    let snapshot = match phase_post_route {
+        WaitingPhase::Allocated(record) => return Ok((ClaimOutcome::Claim(record), all_failures)),
         WaitingPhase::Standing(standing) => {
             (standing.data.waits.clone(), free_runs(&standing.data))
         }
@@ -8114,17 +9788,20 @@ fn claim_routed_waiting_with_full(
         Some(description),
     );
     let outcome = settle_score(transport, &request);
-    let standing = match waiting_phase(
+    let (phase_post_score, failures_p3) = waiting_phase(
         &stack,
         agent,
         settled.draw(),
+        options.ttl,
         Some(&routed),
         options.probe_ports,
         git,
         prober,
         saver,
-    )? {
-        WaitingPhase::Allocated(record) => return Ok(ClaimOutcome::Claim(record)),
+    )?;
+    all_failures.extend(failures_p3);
+    let standing = match phase_post_score {
+        WaitingPhase::Allocated(record) => return Ok((ClaimOutcome::Claim(record), all_failures)),
         WaitingPhase::Standing(standing) => standing,
     };
     let mut routing_line = RoutingLine::new(agent, description, model);
@@ -8138,12 +9815,13 @@ fn claim_routed_waiting_with_full(
         agent,
         settled.name(),
         wait_for,
+        options.ttl,
         &request,
         outcome,
         Some(routing_line),
         saver,
     )?;
-    Ok(ClaimOutcome::Wait(wait))
+    Ok((ClaimOutcome::Wait(wait), all_failures))
 }
 
 #[cfg(test)]
@@ -9307,6 +10985,8 @@ mod tests {
                 database: "switchyard_holder".to_string(),
                 env_file: "worktrees/holder/.env.switchyard".to_string(),
                 claimed_at: "2026-11-27T00:00:00+00:00".to_string(),
+                // Mechanical consequence of SY-32: Record carries optional expires_at, None for unbounded claims.
+                expires_at: None,
             },
         );
         let prober = RecordingProber {
