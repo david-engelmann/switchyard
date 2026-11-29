@@ -1293,3 +1293,193 @@ def test_s4_docstrings_inclusive_bounds_profile_routed_block_timeout_and_sigint_
 
 
 
+
+def test_v1_0_0_version_exports_and_pep561_stub_parity(tmp_path):
+    import ast
+    import inspect
+    import os
+    import pathlib
+    import re
+    import typing
+
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        tomllib = None
+
+    def extract_toml_version_fallback(text, section):
+        in_sec = False
+        header = f"[{section}]"
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_sec = stripped == header
+                continue
+            if in_sec:
+                m = re.match(r'^version\s*=\s*"([^"]+)"$', stripped)
+                if m is not None:
+                    return m.group(1)
+        raise AssertionError(f"missing [{section}] version")
+
+    def extract_toml_version(path, section):
+        text = path.read_text(encoding="utf-8")
+        fallback_ver = extract_toml_version_fallback(text, section)
+        if tomllib is not None:
+            parsed_ver = tomllib.loads(text)[section]["version"]
+            assert parsed_ver == fallback_ver
+            return parsed_ver
+        return fallback_ver
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    cargo_ver = extract_toml_version(repo_root / "Cargo.toml", "package")
+    bind_ver = extract_toml_version(repo_root / "bindings" / "Cargo.toml", "package")
+    pyproj_ver = extract_toml_version(repo_root / "pyproject.toml", "project")
+    assert switchyard.__version__ == "1.0.0"
+    assert cargo_ver == bind_ver == pyproj_ver == switchyard.__version__
+
+    # Verify StrPath and TransportCallable resolve cleanly under typing.get_type_hints
+    # without os or Callable in globalns.
+    ns = {
+        "StrPath": switchyard.StrPath,
+        "TransportCallable": switchyard.TransportCallable,
+    }
+    exec(
+        "def _hint_consumer(p: StrPath, t: TransportCallable) -> None:\n    pass\n",
+        ns,
+    )
+    hints = typing.get_type_hints(
+        ns["_hint_consumer"],
+        globalns={
+            "StrPath": switchyard.StrPath,
+            "TransportCallable": switchyard.TransportCallable,
+        },
+    )
+    assert hints["p"] == typing.Union[str, os.PathLike[str]]
+    assert hints["t"] == typing.Callable[[str], str]
+
+    py_typed = repo_root / "python" / "switchyard" / "py.typed"
+    assert py_typed.is_file()
+    assert py_typed.read_bytes() == b""
+
+    pyi_path = repo_root / "python" / "switchyard" / "__init__.pyi"
+    tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
+    stub_fns = {}
+    stub_classes = {}
+    stub_all = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            stub_fns.setdefault(node.name, []).append(node)
+        elif isinstance(node, ast.ClassDef):
+            stub_classes[node.name] = node
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__all__":
+                    stub_all = ast.literal_eval(node.value)
+
+    assert stub_all == switchyard.__all__
+
+    expected_fns = {
+        "init",
+        "claim",
+        "claim_profile",
+        "claim_routed",
+        "renew",
+        "release",
+        "release_with_report",
+        "status",
+        "doctor",
+        "list",
+        "queue",
+    }
+    assert set(stub_fns.keys()) == expected_fns
+
+    for fn_name, fn_nodes in stub_fns.items():
+        runtime_sig = inspect.signature(getattr(switchyard, fn_name))
+        runtime_pos = [
+            p.name
+            for p in runtime_sig.parameters.values()
+            if p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+        ]
+        runtime_kwonly = [
+            p.name
+            for p in runtime_sig.parameters.values()
+            if p.kind == inspect.Parameter.KEYWORD_ONLY
+        ]
+        for fn_node in fn_nodes:
+            pos_names = [a.arg for a in fn_node.args.args]
+            kwonly_names = [a.arg for a in fn_node.args.kwonlyargs]
+            assert pos_names == runtime_pos, f"positional mismatch on {fn_name}"
+            assert kwonly_names == runtime_kwonly, f"kwonly mismatch on {fn_name}"
+        general_node = fn_nodes[-1]
+        pos_defaults = [ast.literal_eval(d) for d in general_node.args.defaults]
+        runtime_pos_defaults = [
+            p.default
+            for p in runtime_sig.parameters.values()
+            if p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+            and p.default is not inspect.Parameter.empty
+        ]
+        assert pos_defaults == runtime_pos_defaults, f"defaults mismatch on {fn_name}"
+        kw_defaults = [
+            ast.literal_eval(d)
+            for d in general_node.args.kw_defaults
+            if d is not None
+        ]
+        runtime_kw_defaults = [
+            p.default
+            for p in runtime_sig.parameters.values()
+            if p.kind == inspect.Parameter.KEYWORD_ONLY
+            and p.default is not inspect.Parameter.empty
+        ]
+        assert kw_defaults == runtime_kw_defaults, f"kw defaults mismatch on {fn_name}"
+
+    def typed_dict_keys(cls_name):
+        cls_node = stub_classes[cls_name]
+        keys = []
+        for base in cls_node.bases:
+            if isinstance(base, ast.Name) and base.id in stub_classes:
+                keys.extend(typed_dict_keys(base.id))
+        for stmt in cls_node.body:
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                keys.append(stmt.target.id)
+        return keys
+
+    stack = tmp_path / "stub-parity-stack"
+    pool = switchyard.init(stack, range_count=1)
+    claimed_ttl = switchyard.claim(stack, "alpha", ttl=120)
+    renewed = switchyard.renew(stack, "alpha", ttl=300)
+    st_row = switchyard.status(stack, "alpha")
+    wait_row = switchyard.claim(stack, "waiter", wait=True)
+    rel_rep = switchyard.release_with_report(stack, "alpha")
+    switchyard.release(stack, "waiter")
+    claimed_plain = switchyard.claim(stack, "plain")
+    (stack / ".tmp-orphan").write_text("x\n", encoding="utf-8")
+    doc_rep = switchyard.doctor(stack)
+
+    assert typed_dict_keys("PortPoolDict") == list(pool.keys())
+    assert typed_dict_keys("RecordDict") == list(claimed_ttl.keys())
+    assert typed_dict_keys("_RecordRequired") == list(claimed_plain.keys())
+    assert typed_dict_keys("WaitDict") == list(wait_row.keys())
+    assert typed_dict_keys("RenewReportDict") == list(renewed.keys())
+    assert typed_dict_keys("ReleaseReportDict") == list(rel_rep.keys())
+    assert typed_dict_keys("StatusReportDict") == list(st_row.keys())
+    assert typed_dict_keys("DoctorReportDict") == list(doc_rep.keys())
+    assert typed_dict_keys("DoctorIssueDict") == list(doc_rep["issues"][0].keys())
+
+    for exc_name in (
+        "SwitchyardError",
+        "RefusalError",
+        "NotInitialisedError",
+        "CorruptRegistryError",
+        "InvalidNameError",
+    ):
+        assert exc_name in stub_classes
+        cls = getattr(switchyard, exc_name)
+        assert issubclass(cls, switchyard.SwitchyardError)
+
+    import sys
+
+    sys.path.insert(0, str(repo_root / "tests"))
+    try:
+        import typecheck_switchyard  # noqa: F401
+    finally:
+        sys.path.pop(0)
