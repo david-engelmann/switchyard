@@ -1775,3 +1775,98 @@ fn non_utf8_stack_lifecycle_and_raw_judge_arg_bytes_preserve_os_bytes() {
     assert!(String::from_utf8_lossy(&routed.stdout).contains("ports 20000-20019"));
     assert_eq!(std::fs::read(&captured).unwrap(), b"raw-\xff-payload");
 }
+
+#[test]
+fn a_forwarded_signal_stops_the_standing_child_and_its_descendants() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let base = temp_dir("forwarded-signal");
+    let stack = init_stack_dir(&base, &[]);
+    let heartbeat = base.join("heartbeat");
+    // The judge backgrounds the same heartbeat loop the unit pin
+    // in the command line's own tests staged and then sleeps in
+    // the foreground, so the binary stands waiting on the judge
+    // child when the signal lands. The forward must reach the
+    // whole group. A forward aimed only at the judge leaves the
+    // loop appending, and this test fails against it. The script
+    // is staged and renamed into place, as the suites stage
+    // theirs.
+    let staged = base.join("judge.staged");
+    std::fs::write(
+        &staged,
+        format!(
+            "#!/bin/sh\nread _request\nwhile true; do echo tick >> {}; sleep 0.2; done &\nsleep 30\n",
+            heartbeat.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let program = base.join("judge.sh");
+    std::fs::rename(&staged, &program).unwrap();
+    let mut binary = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .arg("claim")
+        .arg("alpha")
+        .arg("--stack")
+        .arg(&stack)
+        .arg("--describe")
+        .arg("Run the api server")
+        .arg("--default-profile")
+        .arg("lean")
+        .arg("--judge-command")
+        .arg("/bin/sh")
+        .arg("--judge-arg")
+        .arg(&program)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Wait until the background loop writes its first tick before
+    // signalling, rather than assuming a fixed sleep covers first
+    // execution, the correction the unit pin carried under SY-26.
+    // The first tick also proves the binary stands inside the
+    // consultation with the judge recorded for forwarding.
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    while !heartbeat.is_file() && Instant::now() < start_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let started = heartbeat.is_file();
+    if !started {
+        let _ = binary.kill();
+        let _ = binary.wait();
+    }
+    assert!(
+        started,
+        "the judge's heartbeat never started, so the binary never stood waiting on the judge"
+    );
+    // The signal a supervisor sends the binary itself. The
+    // handler the binary installs must forward it to the group
+    // the judge leads, and the binary must then exit.
+    unsafe {
+        libc::kill(binary.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stopped = loop {
+        match binary.try_wait().unwrap() {
+            Some(_) => break true,
+            None if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None => break false,
+        }
+    };
+    if !stopped {
+        let _ = binary.kill();
+        let _ = binary.wait();
+    }
+    assert!(stopped, "the signalled binary did not exit");
+    std::thread::sleep(Duration::from_millis(300));
+    let settled = std::fs::metadata(&heartbeat).unwrap().len();
+    std::thread::sleep(Duration::from_millis(1500));
+    let later = std::fs::metadata(&heartbeat).unwrap().len();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(
+        settled, later,
+        "the descendant of the signalled judge kept running"
+    );
+}
