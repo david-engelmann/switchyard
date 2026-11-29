@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Once;
 
 use switchyard::{
     claim, claim_profile, claim_profile_waiting, claim_routed_waiting, claim_waiting, init_stack,
@@ -35,7 +36,29 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// Point the process environment at the harness-owned global git
+/// configuration, once per test process, before any stack is
+/// built. The library's git calls run in this process and read
+/// the calling environment, so the variable has to stand in the
+/// process environment itself. Git detaches background
+/// auto-maintenance by default, and the housekeeping rewrites
+/// files under .git while it runs, which races the whole-tree
+/// snapshots the changes-nothing pins compare. The configuration
+/// disables maintenance and automatic garbage collection, so no
+/// detached housekeeping ever runs on a fixture repository. This
+/// file is its own integration test crate, so it carries its own
+/// copy of the writer tests/switchyard.rs carries.
+fn install_git_config_global() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let path = temp_dir("git-config").join("gitconfig");
+        std::fs::write(&path, "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n").unwrap();
+        std::env::set_var("GIT_CONFIG_GLOBAL", &path);
+    });
+}
+
 fn stack_with(tag: &str, start: i128, range_size: i128, range_count: i128) -> PathBuf {
+    install_git_config_global();
     let stack = temp_dir(tag).join("stack");
     init_stack(&stack, start, range_size, range_count).unwrap();
     stack
