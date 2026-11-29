@@ -1788,7 +1788,7 @@ fn a_forwarded_signal_stops_the_standing_child_and_its_descendants() {
     // in the command line's own tests staged and then sleeps in
     // the foreground, so the binary stands waiting on the judge
     // child when the signal lands. The forward must reach the
-    // whole group: a forward aimed only at the judge leaves the
+    // whole group. A forward aimed only at the judge leaves the
     // loop appending, and this test fails against it. The script
     // is staged and renamed into place, as the suites stage
     // theirs.
@@ -1830,8 +1830,13 @@ fn a_forwarded_signal_stops_the_standing_child_and_its_descendants() {
     while !heartbeat.is_file() && Instant::now() < start_deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
+    let started = heartbeat.is_file();
+    if !started {
+        let _ = binary.kill();
+        let _ = binary.wait();
+    }
     assert!(
-        heartbeat.is_file(),
+        started,
         "the judge's heartbeat never started, so the binary never stood waiting on the judge"
     );
     // The signal a supervisor sends the binary itself. The
