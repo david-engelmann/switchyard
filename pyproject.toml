@@ -1,0 +1,45 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "switchyard-ai"
+version = "1.0.0"
+description = "Switchyard furnishes isolated workspaces for parallel agents, each a worktree on its own branch with its own port range, database name, and env file, and it bounds claims with quarantine-safe leases, routes claims by job description, and queues or blocks the claims that must wait."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+keywords = ["agents", "worktree", "ports", "orchestration", "leases"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/david-engelmann/switchyard"
+Repository = "https://github.com/david-engelmann/switchyard"
+Documentation = "https://docs.rs/switchyard-ai"
+Changelog = "https://github.com/david-engelmann/switchyard/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+manifest-path = "bindings/Cargo.toml"
+module-name = "switchyard._switchyard"
+python-source = "python"
+features = ["extension-module"]
+include = [{ path = "LICENSE", format = ["sdist", "wheel"] }]
+exclude = ["tests/**", "crates/**", "examples/**", ".github/**", "Dockerfile", ".dockerignore"]
