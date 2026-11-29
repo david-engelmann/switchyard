@@ -1796,7 +1796,7 @@ fn a_forwarded_signal_stops_the_standing_child_and_its_descendants() {
     std::fs::write(
         &staged,
         format!(
-            "#!/bin/sh\nwhile true; do echo tick >> {}; sleep 0.2; done &\nsleep 30\n",
+            "#!/bin/sh\nread _request\nwhile true; do echo tick >> {}; sleep 0.2; done &\nsleep 30\n",
             heartbeat.display()
         ),
     )
