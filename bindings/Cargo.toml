@@ -1,16 +1,19 @@
 [package]
 name = "switchyard-bindings"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
+rust-version = "1.89"
+publish = false
 description = "The thin Python binding over the switchyard crate, carrying no logic of its own"
 license = "MIT"
+repository = "https://github.com/david-engelmann/switchyard"
 
 [lib]
-name = "switchyard"
-crate-type = ["cdylib", "rlib"]
+name = "_switchyard"
+crate-type = ["cdylib"]
 
 [dependencies]
-switchyard-core = { package = "switchyard", path = ".." }
+switchyard-core = { package = "switchyard-ai", path = ".." }
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 
 [features]

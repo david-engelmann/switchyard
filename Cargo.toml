@@ -1,14 +1,37 @@
 [workspace]
-members = [".", "bindings"]
-default-members = ["."]
+members = [".", "crates/codepoint_scan", "bindings"]
+default-members = [".", "crates/codepoint_scan"]
 resolver = "2"
 
 [package]
-name = "switchyard"
-version = "0.1.0"
+name = "switchyard-ai"
+version = "1.0.0"
 edition = "2021"
-description = "Switchyard furnishes isolated workspaces for parallel agents, each a worktree on its own branch with its own port range, database name, and env file, and it routes claims by job description and queues the claims that must wait."
+rust-version = "1.89"
+default-run = "switchyard"
+description = "Switchyard furnishes isolated workspaces for parallel agents, each a worktree on its own branch with its own port range, database name, and env file, and it bounds claims with quarantine-safe leases, routes claims by job description, and queues or blocks the claims that must wait."
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/david-engelmann/switchyard"
+homepage = "https://github.com/david-engelmann/switchyard"
+documentation = "https://docs.rs/switchyard-ai"
+keywords = ["agents", "worktree", "ports", "orchestration", "leases"]
+categories = ["command-line-utilities", "concurrency", "development-tools"]
+exclude = [
+    "AGENTS.md",
+    "CONTRACT.md",
+    "ROADMAP.md",
+    "CHANGELOG.md",
+    "Dockerfile",
+    ".dockerignore",
+    "pyproject.toml",
+    ".github/**",
+    "bindings/**",
+    "crates/**",
+    "examples/**",
+    "python/**",
+    "tests/**",
+]
 
 [lib]
 name = "switchyard"
@@ -18,13 +41,17 @@ path = "src/lib.rs"
 name = "switchyard"
 path = "src/bin/switchyard.rs"
 
-[[bin]]
-name = "codepoint_scan"
-path = "src/bin/codepoint_scan.rs"
-
 [dependencies]
 serde = "1"
 serde_json = "1"
 getrandom = "0.3"
 libc = "0.2"
 sha2 = "0.10"
+
+[profile.release]
+strip = "symbols"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/switchyard-v{ version }-{ target }.tar.gz"
+bin-dir = "switchyard"
+pkg-fmt = "tgz"

@@ -2,9 +2,11 @@
 
 Switchyard furnishes isolated workspaces for parallel agents, each a worktree on its own branch with its own port range, database name, and env file, and it bounds claims with quarantine-safe leases, routes claims by job description, and queues or blocks the claims that must wait.
 
-Switchyard is a worktree and port orchestrator carried by a Rust library with a command line and a thin Python binding. One stack directory holds a git repository, the worktrees, and one registry file that records the port pool and every standing claim and wait. A claim creates the worktree and the branch, draws the port ranges, derives the database name, and writes the env file in one operation under one file lock, and a release or a lazy lease-expiry sweep returns freed ranges and furnishes any waiting claim those ranges can serve.
+Switchyard is a worktree and port orchestrator carried by a Rust library (`switchyard-ai`), the `switchyard` command line, and a typed `abi3` Python package (`switchyard-ai`, imported as `switchyard`). One stack directory holds a git repository, the worktrees, and one registry file that records the port pool and every standing claim and wait. A claim creates the worktree and the branch, draws the port ranges, derives the database name, and writes the env file in one operation under one file lock, and a release or a lazy lease-expiry sweep returns freed ranges and furnishes any waiting claim those ranges can serve.
 
 [![CI](https://github.com/david-engelmann/switchyard/actions/workflows/ci.yml/badge.svg)](https://github.com/david-engelmann/switchyard/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/switchyard-ai.svg)](https://crates.io/crates/switchyard-ai)
+[![PyPI](https://img.shields.io/pypi/v/switchyard-ai.svg)](https://pypi.org/project/switchyard-ai/)
 
 ```
 AGENT  BRANCH            PORTS        DATABASE          WORKTREE
@@ -13,15 +15,35 @@ alpha  switchyard/alpha  20000-20009  switchyard_alpha  worktrees/alpha
 
 ## Install
 
-Switchyard builds from source with Cargo. Clone the repo and install the binary onto your path.
+Install the `switchyard` command line from crates.io with Cargo or from prebuilt Unix release archives with `cargo-binstall`.
 
+```sh
+cargo install switchyard-ai
 ```
+
+```sh
+cargo binstall switchyard-ai
+```
+
+Install the typed Python package (`import switchyard`) from PyPI. Prebuilt `abi3` wheels cover Python 3.9 and newer across Linux and macOS.
+
+```sh
+pip install switchyard-ai
+```
+
+Run the non-root container image (carrying `switchyard` and `git` at UID `65532`) directly against a mounted working directory.
+
+```sh
+docker run --rm -v "$PWD:/work" ghcr.io/david-engelmann/switchyard:1.0.0 --help
+```
+
+To build and install from a local checkout, run Cargo from the repository root. Because the workspace isolates the internal `codepoint_scan` helper under `crates/codepoint_scan` with `publish = false`, installing the root crate places only `switchyard` in `~/.cargo/bin` without helper binary collisions.
+
+```sh
 git clone https://github.com/david-engelmann/switchyard.git
 cd switchyard
-cargo install --path . --bin switchyard
+cargo install --path .
 ```
-
-The install puts the switchyard binary in the Cargo bin directory. On a default install that directory is ~/.cargo/bin, and it must stand on your PATH for the switchyard command to resolve. The command names the switchyard binary on purpose. The repo also builds a codepoint_scan helper, and a machine that already carries that helper from a sibling repo refuses a plain install, so the named form installs switchyard alone.
 
 ## Quickstart
 
@@ -219,7 +241,7 @@ switchyard completions zsh > _switchyard
 
 ### The Python binding
 
-The crate carries a thin Python binding for the orchestrators that furnish runs from Python. The binding lives in the bindings folder as its own crate and wraps the same library the command line wraps, so a claim made through Python and a claim made through the binary land in the same registry and follow the same rules. Build it into a virtual environment with maturin.
+The `switchyard-ai` Python distribution (`import switchyard`) wraps the same Rust library the command line wraps, so a claim made through Python and a claim made through the binary land in the same registry and follow the same rules. Install it from PyPI with `pip install switchyard-ai`, or build it from source into a virtual environment with `maturin`. The package ships PEP 561 `py.typed` markers and complete `python/switchyard/__init__.pyi` static type stubs verified under `mypy --strict` and `pyright`.
 
 ```
 python -m venv .venv
@@ -238,7 +260,7 @@ What does not. Consultation runs through one operator supplied command per consu
 
 What is not built. Unbounded claims that omit --ttl and renew never expire on their own. There is no network service and no process supervision inside the worktrees a claim furnishes, and one stack serves the callers that share its filesystem. Switchyard runs no network client and holds no credentials.
 
-The contract lives in CONTRACT.md and carries the setup obligations S1 to S5 and the Round 1 feature obligations SY-1 to SY-10 and the Round 3 routing amendment adding obligations SY-11 to SY-16 and the Round 4 wait queue amendment adding obligations SY-17 to SY-24 and the Round 5 hardening amendment adding obligation SY-25 and the slice SY-S1 gate parity and durability amendment adding obligation SY-26 and the slice SY-S2 repository attachment, safe release, and doctor amendment adding obligations SY-27 to SY-29 and the slice SY-S3 host port probing, env templates, and worktreeinclude seeding amendment adding obligations SY-30 and SY-31 and the slice SY-S4 claim leases, blocking waits, JSON output, and reference judge amendment adding obligations SY-32 to SY-34. The registry document, the optional stack config document, and the routing, queue, and claims logs are contract surfaces specified there, and the registry shape the retired Python implementation wrote is carried in tests as fixtures the Rust suite reads. The Rust test suite carries 254 root tests across every operation and the Python binding smoke test carries 29, and both suites pass on the current head with the binding built the way CI builds it.
+The contract lives in CONTRACT.md and carries the setup obligations S1 to S5 and the Round 1 feature obligations SY-1 to SY-10 and the Round 3 routing amendment adding obligations SY-11 to SY-16 and the Round 4 wait queue amendment adding obligations SY-17 to SY-24 and the Round 5 hardening amendment adding obligation SY-25 and the slice SY-S1 gate parity and durability amendment adding obligation SY-26 and the slice SY-S2 repository attachment, safe release, and doctor amendment adding obligations SY-27 to SY-29 and the slice SY-S3 host port probing, env templates, and worktreeinclude seeding amendment adding obligations SY-30 and SY-31 and the slice SY-S4 claim leases, blocking waits, JSON output, and reference judge amendment adding obligations SY-32 to SY-34 and the slice SY-S5 workspace isolation, public packaging, type stubs, and release automation amendment updating obligation S2 and adding obligation SY-35. The registry document, the optional stack config document, and the routing, queue, and claims logs are contract surfaces specified there, and the registry shape the retired Python implementation wrote is carried in tests as fixtures the Rust suite reads. The Rust workspace suite carries 261 tests across 245 root switchyard-ai tests and 16 codepoint_scan tests, and the Python binding smoke test carries 30, and all suites alongside mypy --strict and pyright pass on the current head.
 
 Closed perfection rounds are 100 of 100. A round closes only when its full cycle of work and audit and review and red team and approval has run. The program began as a seed commit whose state is independently verifiable against e7e7d53dcd4d41fe5b46d0c51f1808872ff133fb.
 

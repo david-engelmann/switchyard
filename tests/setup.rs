@@ -5,7 +5,12 @@
 //! suite was written. Two facts changed with the Rust conversion
 //! and the change is stated where it lands. The CI gate commands
 //! are the Rust gate commands of amended obligation S2, and the
-//! contract substance pin asserts the amended S2 phrases.
+//! contract substance pin asserts the amended S2 phrases. Slice
+//! SY-S5 amends Obligation S2 and adds Obligation SY-35, moving the
+//! codepoint_scan binary and its standalone scanner integration pins
+//! into crates/codepoint_scan while keeping the repository-tree scan
+//! pin here and adding workspace packaging, version parity, PEP 561
+//! stub, Docker, and release workflow pins.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,9 +19,13 @@ use sha2::{Digest, Sha256};
 
 const MARKER: &str = "<!-- repo annex below this line -->";
 const GATE_COMMAND: &str = "cargo test";
-const SCAN_COMMAND: &str = "cargo run --bin codepoint_scan";
+// SY-S5 mechanical update (amended Obligation S2, Obligation SY-35):
+// codepoint_scan now lives in the isolated unpublished workspace crate
+// `crates/codepoint_scan` and runs through `-p codepoint_scan`.
+const SCAN_COMMAND: &str = "cargo run -p codepoint_scan";
 const FMT_COMMAND: &str = "cargo fmt --check";
 const CLIPPY_COMMAND: &str = "cargo clippy --all-targets -- -D warnings";
+const PACKAGE_COMMAND: &str = "cargo package --locked -p switchyard-ai";
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -24,16 +33,6 @@ fn root() -> PathBuf {
 
 fn read(name: &str) -> String {
     std::fs::read_to_string(root().join(name)).unwrap()
-}
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "switchyard-setup-test-{}-{tag}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 #[test]
@@ -126,46 +125,52 @@ fn flush_step(step_lines: &mut Vec<String>, commands: &mut Vec<String>) {
     step_lines.clear();
 }
 
-/// A job head line of the workflow, a key standing at the two
-/// space indent the jobs of ci.yml are keyed at, so the parser
-/// can tell one job from the next in a file it reads as lines.
-fn is_job_head(line: &str) -> bool {
-    line.starts_with("  ")
-        && !line.starts_with("   ")
-        && line.trim_end().ends_with(':')
-        && !line.trim().starts_with('-')
-}
-
-fn run_commands(ci_text: &str) -> Vec<String> {
-    run_commands_for_job(ci_text, "test:")
+fn job_section(ci_text: &str, target_job: &str) -> String {
+    let mut section = String::new();
+    let mut in_target = false;
+    let target_header = format!("{target_job}:");
+    for line in ci_text.lines() {
+        let head = line.split(" #").next().unwrap_or("");
+        let top_level = !head.is_empty()
+            && !head.starts_with(' ')
+            && !head.starts_with('#')
+            && head.trim_end().ends_with(':');
+        if top_level {
+            if in_target {
+                break;
+            }
+            continue;
+        }
+        let job_line =
+            head.starts_with("  ") && !head.starts_with("   ") && head.trim_end().ends_with(':');
+        if job_line {
+            if in_target {
+                break;
+            }
+            in_target = head.trim() == target_header;
+            continue;
+        }
+        if in_target {
+            section.push_str(line);
+            section.push('\n');
+        }
+    }
+    section
 }
 
 fn run_commands_for_job(ci_text: &str, target_job: &str) -> Vec<String> {
+    let job_name = target_job.trim_end_matches(':');
+    let section = job_section(ci_text, job_name);
+    if section.is_empty() {
+        return Vec::new();
+    }
     let mut commands = Vec::new();
     let mut step_lines: Vec<String> = Vec::new();
-    let mut in_jobs = false;
     let mut in_steps = false;
-    let mut in_target_job = false;
     let mut job_disabled = false;
-    for line in ci_text.lines() {
+    for line in section.lines() {
         let stripped = line.trim();
         if stripped.starts_with('#') {
-            continue;
-        }
-        if stripped == "jobs:" {
-            in_jobs = true;
-            continue;
-        }
-        if in_jobs && is_job_head(line) {
-            // A new job ends the active job's steps. The run
-            // commands of another job are that job's own and
-            // are never collected for target_job.
-            flush_step(&mut step_lines, &mut commands);
-            in_target_job = stripped == target_job;
-            in_steps = false;
-            continue;
-        }
-        if !in_target_job {
             continue;
         }
         if !in_steps && stripped.starts_with("if:") {
@@ -201,34 +206,84 @@ fn run_commands_for_job(ci_text: &str, target_job: &str) -> Vec<String> {
     commands
 }
 
+fn run_commands(ci_text: &str) -> Vec<String> {
+    run_commands_for_job(ci_text, "test")
+}
+
 #[test]
 fn ci_runs_the_local_gate_commands() {
-    // Extended under SY-26 as a mechanical consequence of adding
-    // the macos workflow job so both the ubuntu test job and the
-    // macos job are verified to run the four local gate commands.
+    // Extended under SY-26 for macos and under SY-35 (amended Obligation S2)
+    // to verify `cargo run -p codepoint_scan`, `cargo package --locked -p switchyard-ai`,
+    // and the Rust 1.89.0 MSRV check alongside the required `test` and `macos` jobs.
     let ci_text = read(".github/workflows/ci.yml");
-    for job in ["test:", "macos:"] {
+    for job in ["test", "macos"] {
         let commands = run_commands_for_job(&ci_text, job);
         assert!(commands.iter().any(|c| c == GATE_COMMAND), "{job}");
         assert!(commands.iter().any(|c| c == SCAN_COMMAND), "{job}");
         assert!(commands.iter().any(|c| c == FMT_COMMAND), "{job}");
         assert!(commands.iter().any(|c| c == CLIPPY_COMMAND), "{job}");
     }
+    let test_commands = run_commands_for_job(&ci_text, "test");
+    assert!(test_commands.iter().any(|c| c == PACKAGE_COMMAND));
+
+    let msrv_sec = job_section(&ci_text, "msrv");
+    assert!(!msrv_sec.is_empty(), "the workflow carries no msrv job");
+    assert!(msrv_sec.contains("toolchain: \"1.89.0\""));
+    let msrv_cmds = run_commands_for_job(&ci_text, "msrv");
+    assert!(msrv_cmds
+        .iter()
+        .any(|c| c == "cargo check --workspace --locked --all-targets"));
+}
+
+#[test]
+fn ci_runs_the_binding_smoke_and_typecheck_jobs() {
+    let text = read(".github/workflows/ci.yml");
+    let section = job_section(&text, "binding");
+    assert!(!section.is_empty(), "the workflow carries no binding job");
+    for needle in [
+        "runs-on: ubuntu-latest",
+        "python-version: \"3.12\"",
+        "maturin develop --manifest-path bindings/Cargo.toml",
+        "python -m pytest tests/test_binding_smoke.py",
+        "mypy --strict python/switchyard tests/typecheck_switchyard.py",
+        "pyright python/switchyard tests/typecheck_switchyard.py",
+        "PYTHONPATH=python pyright --verifytypes switchyard --ignoreexternal",
+        "maturin build --release --locked --out dist --manifest-path bindings/Cargo.toml",
+        "maturin sdist --out dist --manifest-path bindings/Cargo.toml",
+        "switchyard/py.typed",
+        "switchyard/__init__.pyi",
+        "python/switchyard/py.typed",
+        "python/switchyard/__init__.pyi",
+    ] {
+        let stands = section.lines().any(|line| {
+            let stripped = line.trim();
+            !stripped.starts_with('#') && stripped.contains(needle)
+        });
+        assert!(stands, "the binding job lost {needle}");
+    }
+
+    let matrix_sec = job_section(&text, "binding-matrix");
+    assert!(
+        !matrix_sec.is_empty(),
+        "the workflow carries no binding-matrix job"
+    );
+    assert!(matrix_sec.contains("runs-on: ubuntu-24.04"));
+    assert!(matrix_sec.contains("python-version: [\"3.9\", \"3.13\"]"));
+    assert!(matrix_sec.contains("\"pytest>=8.0.0,<10\""));
+    assert!(matrix_sec.contains("maturin develop --manifest-path bindings/Cargo.toml"));
+    assert!(matrix_sec.contains("python -m pytest tests/test_binding_smoke.py"));
 }
 
 #[test]
 fn ci_gate_parser_does_not_credit_a_later_job_with_a_gate_command() {
     let ci_text = read(".github/workflows/ci.yml");
-    // Move the scan step out of the test job and stand it at
-    // the end of the file, where it belongs to the binding
-    // job. The parser must still report the gate commands the
-    // test job itself runs and must not report the scan,
-    // because obligation S2 speaks of the gate the workflow's
-    // test job runs, not of a command standing anywhere in
-    // the file.
+    // SY-S5 mechanical update (amended Obligation S2, SY-35): match the
+    // `-p codepoint_scan` step text in `test`, strip it out of `test`
+    // and `macos`, and append it at the end of the file under the last
+    // job to prove `run_commands` credits only `test`'s own steps.
     let scan_step = concat!(
         "      - name: Run the codepoint scan\n",
-        "        run: cargo run --bin codepoint_scan\n"
+        "        run: cargo run -p codepoint_scan\n"
     );
     assert!(ci_text.contains(scan_step));
     let mut moved = ci_text.replace(scan_step, "");
@@ -241,78 +296,141 @@ fn ci_gate_parser_does_not_credit_a_later_job_with_a_gate_command() {
     assert!(!commands.iter().any(|c| c == SCAN_COMMAND));
 }
 
-#[test]
-fn ci_carries_the_fleet_credential_hygiene() {
-    let text = read(".github/workflows/ci.yml");
-    // Extended under SY-26 as a mechanical consequence of adding
-    // the macos workflow job: every checkout step across test,
-    // binding, and macos must disable credential persistence, zero
-    // jobs or steps may carry if: false, zero permission lines may
-    // grant write access, and every toolchain action must pin a
-    // 40-character SHA.
-    assert!(text.contains("permissions:"));
-    assert!(text.contains("contents: read"));
-    assert!(text.contains("  test:\n    runs-on: ubuntu-latest"));
-    assert!(text.contains("  binding:\n    runs-on: ubuntu-latest"));
-    assert!(text.contains("  macos:\n    runs-on: macos-latest"));
-    assert!(!text.contains("rust-toolchain@master"));
-    for line in text.lines() {
-        let stripped = line.trim();
-        if stripped.starts_with('#') {
-            continue;
+fn verify_job_checkouts(
+    text: &str,
+    jobs: &[&str],
+    min_checkouts: usize,
+    required_ref: Option<&str>,
+) -> Result<(), String> {
+    let mut checkout_total = 0usize;
+    for job in jobs {
+        let section = job_section(text, job);
+        if section.is_empty() {
+            return Err(format!("missing job {job}"));
         }
-        assert!(!stripped.contains(": write"), "{line}");
-        assert!(!stripped.contains("write-all"), "{line}");
-        if let Some(rest) = stripped.strip_prefix("if:") {
+        let mut in_steps = false;
+        let mut current_step: Vec<String> = Vec::new();
+        let verify_step = |step: &[String], count: &mut usize| -> Result<(), String> {
+            let is_checkout = step
+                .iter()
+                .any(|line| line.starts_with("uses:") && line.contains("actions/checkout@"));
+            if is_checkout {
+                *count += 1;
+                if !step.iter().any(|line| line == "persist-credentials: false") {
+                    return Err(format!(
+                        "checkout step in job {job} lacks persist-credentials: false"
+                    ));
+                }
+                if let Some(expected_ref) = required_ref {
+                    if !step.iter().any(|line| line == expected_ref) {
+                        return Err(format!("checkout step in job {job} lacks {expected_ref}"));
+                    }
+                }
+            }
+            Ok(())
+        };
+        for raw_line in section.lines() {
+            let stripped = raw_line.trim();
+            if stripped.starts_with('#') || stripped.is_empty() {
+                continue;
+            }
+            if stripped == "steps:" {
+                in_steps = true;
+                continue;
+            }
+            if in_steps && stripped.starts_with("- ") {
+                verify_step(&current_step, &mut checkout_total)?;
+                current_step.clear();
+                current_step.push(stripped[2..].trim().to_string());
+                continue;
+            }
+            if in_steps {
+                current_step.push(stripped.to_string());
+            }
+        }
+        verify_step(&current_step, &mut checkout_total)?;
+    }
+    if checkout_total < min_checkouts {
+        return Err(format!(
+            "expected at least {min_checkouts} checkouts, saw {checkout_total}"
+        ));
+    }
+    Ok(())
+}
+
+fn ci_hygiene_holds(text: &str) -> Result<(), String> {
+    let Some((header, _)) = text.split_once("\njobs:\n") else {
+        return Err("missing jobs: section".to_string());
+    };
+    let header_lines: Vec<&str> = header
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    if !header_lines.contains(&"permissions:") || !header_lines.contains(&"contents: read") {
+        return Err("missing top-level read-only contents permission".to_string());
+    }
+    let active_lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    for line in &active_lines {
+        if line.contains(": write") || line.contains("write-all") {
+            return Err(format!("elevated permission line: {line}"));
+        }
+        let unbulleted = line.strip_prefix("- ").unwrap_or(line);
+        if let Some(rest) = unbulleted.strip_prefix("if:") {
             let normalized = rest
                 .trim()
                 .trim_matches(|c| c == '\'' || c == '"')
                 .to_lowercase();
-            assert_ne!(normalized, "false", "disabled workflow item: {line}");
-        }
-    }
-    let mut checkout_steps: Vec<Vec<String>> = Vec::new();
-    let mut current_checkout: Option<Vec<String>> = None;
-    for line in text.lines() {
-        let stripped = line.trim();
-        if stripped.starts_with('#') {
-            continue;
-        }
-        if is_job_head(line) || stripped.starts_with("- ") {
-            if let Some(step) = current_checkout.take() {
-                checkout_steps.push(step);
+            if normalized == "false" {
+                return Err(format!("disabled job or step: {line}"));
             }
-            if stripped.starts_with("- ") && stripped.contains("actions/checkout@") {
-                current_checkout = Some(vec![stripped.to_string()]);
-            }
-            continue;
-        }
-        if let Some(step) = current_checkout.as_mut() {
-            step.push(stripped.to_string());
         }
     }
-    if let Some(step) = current_checkout.take() {
-        checkout_steps.push(step);
+    verify_job_checkouts(
+        text,
+        &["test", "macos", "msrv", "binding", "binding-matrix"],
+        5,
+        None,
+    )
+}
+
+#[test]
+fn ci_carries_the_fleet_credential_hygiene() {
+    let text = read(".github/workflows/ci.yml");
+    // Extended under SY-26 for macos and under SY-35 for msrv and
+    // binding-matrix while keeping exact required job names test,
+    // macos, and binding: every checkout step across all five jobs
+    // disables credential persistence, zero jobs or steps carry
+    // if: false, zero permission lines grant write access, and every
+    // third-party action pins a 40-character commit SHA.
+    assert!(text.contains("  test:\n    runs-on: ubuntu-latest"));
+    assert!(text.contains("  macos:\n    runs-on: macos-latest"));
+    assert!(text.contains("  binding:\n    runs-on: ubuntu-latest"));
+    if let Err(reason) = ci_hygiene_holds(&text) {
+        panic!("CI hygiene failed, {reason}");
     }
-    assert_eq!(
-        checkout_steps.len(),
-        3,
-        "expected checkout in test, binding, and macos"
-    );
-    for (index, step) in checkout_steps.iter().enumerate() {
-        assert!(
-            step.iter().any(|line| line == "persist-credentials: false"),
-            "checkout step {index} missing persist-credentials: false: {step:?}"
-        );
-    }
+    let stripped_once = text.replacen("          persist-credentials: false\n", "", 1);
+    assert!(ci_hygiene_holds(&stripped_once).is_err());
+    let elevated = text.replace("contents: read", "contents: write");
+    assert!(ci_hygiene_holds(&elevated).is_err());
+    let write_all = text.replace("permissions:\n  contents: read", "permissions: write-all");
+    assert!(ci_hygiene_holds(&write_all).is_err());
+    let disabled_macos = text.replace("  macos:\n", "  macos:\n    if: false\n");
+    assert!(ci_hygiene_holds(&disabled_macos).is_err());
+
+    assert!(!text.contains("rust-toolchain@master"));
     let toolchain_lines: Vec<&str> = text
         .lines()
         .filter(|line| line.contains("dtolnay/rust-toolchain@"))
         .collect();
     assert_eq!(
         toolchain_lines.len(),
-        3,
-        "expected toolchain step in test, binding, and macos"
+        5,
+        "expected toolchain step in test, macos, msrv, binding, and binding-matrix"
     );
     for toolchain_line in toolchain_lines {
         let pin = toolchain_line
@@ -320,12 +438,11 @@ fn ci_carries_the_fleet_credential_hygiene() {
             .nth(1)
             .unwrap()
             .trim();
-        assert_eq!(pin.len(), 40, "{}", toolchain_line);
+        assert_eq!(pin.len(), 40, "{toolchain_line}");
         assert!(
             pin.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "{}",
-            toolchain_line
+            "{toolchain_line}"
         );
     }
 }
@@ -371,98 +488,34 @@ fn ci_gate_parser_rejects_a_job_disabled_with_if_false() {
     assert!(commands.iter().any(|c| c == CLIPPY_COMMAND));
 }
 
-struct ScanOutput {
-    status: i32,
-    stdout: String,
-    stderr: String,
-}
-
-fn scan_tree(root: &Path) -> ScanOutput {
-    let output = Command::new(env!("CARGO_BIN_EXE_codepoint_scan"))
-        .arg(root)
-        .output()
-        .unwrap();
-    ScanOutput {
-        status: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
-}
-
-fn scan_tree_with_extra(root: &Path, extra: &str) -> ScanOutput {
-    let output = Command::new(env!("CARGO_BIN_EXE_codepoint_scan"))
-        .arg(root)
-        .arg(extra)
-        .output()
-        .unwrap();
-    ScanOutput {
-        status: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
-}
-
-// Audit finding SY-A56: the scanner refuses an argument standing
-// after the scan root. Before the fix the extra argument was
-// dropped silently and the scan answered for the root alone, so
-// the first pin below failed on the missing refusal and the
-// second on the count report the old code printed instead.
-
-#[test]
-fn codepoint_scan_refuses_an_argument_after_the_root() {
-    let dir = temp_dir("extra-argument");
-    std::fs::write(dir.join("clean.md"), "clean").unwrap();
-    let result = scan_tree_with_extra(&dir, "second-root");
-    assert_eq!(result.status, 2, "{}", result.stdout);
-    assert!(
-        result.stderr.contains("at most one argument"),
-        "{}",
-        result.stderr
-    );
-    assert_eq!(result.stderr.lines().count(), 1, "{}", result.stderr);
-    assert!(result.stdout.is_empty(), "{}", result.stdout);
-}
-
-#[test]
-fn codepoint_scan_refuses_an_extra_argument_before_scanning() {
-    let dir = temp_dir("extra-argument-dirty");
-    std::fs::write(dir.join("note.md"), "a\u{2014}b").unwrap();
-    let result = scan_tree_with_extra(&dir, "second-root");
-    assert_eq!(result.status, 2, "{}", result.stdout);
-    assert!(result.stdout.is_empty(), "{}", result.stdout);
-}
+// SY-S5 recorded mechanical relocation (amended Obligation S2,
+// Obligation SY-35): the 15 standalone scanner edge-case pins that
+// drove `env!("CARGO_BIN_EXE_codepoint_scan")` moved into
+// `crates/codepoint_scan/tests/scan.rs` alongside the isolated
+// `codepoint_scan` crate, while `codepoint_scan_reports_zero_for_repo_tree`
+// remains here as the root setup smoke pin, running the workspace-built
+// sibling `codepoint_scan` binary directly when built by `default-members`
+// and falling back to `cargo run --quiet --locked -p codepoint_scan` when
+// `--test setup` runs standalone.
 
 #[test]
 fn codepoint_scan_reports_zero_for_repo_tree() {
-    let result = scan_tree(&root());
-    assert_eq!(result.status, 0, "{}", result.stdout);
-    assert!(result.stdout.contains("em dash U+2014 count 0"));
-    assert!(result.stdout.contains("en dash U+2013 count 0"));
-}
-
-#[test]
-fn codepoint_scan_with_no_argument_scans_the_current_directory() {
-    // The scanner's module doc names the scan root defaulting
-    // to the current directory among the port's deliberate
-    // differences from the setup scanner, and the workflow scan
-    // step names no root and relies on that default over the
-    // checkout tree. Every other drive of the scanner in this
-    // suite names its root, so the default stands pinned here.
-    // A scanner defaulting to any fixed tree reports zero
-    // counts over the staged tree at exit 0, and one refusing
-    // with no argument exits 2, and this pin fails on both.
-    let dir = temp_dir("no-argument");
-    std::fs::write(dir.join("note.md"), "a\u{2014}b").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_codepoint_scan"))
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    let sibling_bin = Path::new(env!("CARGO_BIN_EXE_switchyard")).with_file_name("codepoint_scan");
+    let output = if sibling_bin.is_file() {
+        Command::new(&sibling_bin).arg(root()).output().unwrap()
+    } else {
+        Command::new(env!("CARGO"))
+            .args(["run", "--quiet", "--locked", "-p", "codepoint_scan", "--"])
+            .arg(root())
+            .current_dir(root())
+            .output()
+            .unwrap()
+    };
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        stdout.lines().any(|line| line == "em dash U+2014 count 1"),
-        "{stdout}"
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("em dash U+2014 count 0"));
+    assert!(stdout.contains("en dash U+2013 count 0"));
 }
 
 const CANONICAL_ABOVE_MARKER_SHA256: &str =
@@ -498,83 +551,6 @@ fn readme_carries_no_wrong_arc_label() {
 }
 
 #[test]
-fn codepoint_scan_counts_an_em_dash() {
-    let dir = temp_dir("em-dash");
-    std::fs::write(dir.join("note.md"), "a\u{2014}b").unwrap();
-    let result = scan_tree(&dir);
-    assert_eq!(result.status, 1);
-    assert!(result.stdout.contains("em dash U+2014 count 1"));
-    assert!(result.stdout.contains("en dash U+2013 count 0"));
-    assert!(result.stdout.contains("note.md"));
-}
-
-#[test]
-fn codepoint_scan_scans_a_root_whose_name_is_not_unicode() {
-    use std::os::unix::ffi::OsStringExt;
-    let parent = temp_dir("nonunicode");
-    let dir = parent.join(std::ffi::OsString::from_vec(vec![b'r', 0xff, b'o', b't']));
-    // Recorded correction under SY-26 for macOS gate parity: APFS
-    // rejects directory creation on raw 0xff non-UTF-8 byte names
-    // with EILSEQ (or PermissionDenied under seatbelt). Where the
-    // filesystem creates the directory (Linux), the scan counts the
-    // dash inside it at exit 1 as before; where APFS refuses the
-    // mkdir, passing the non-UTF-8 path still proves args_os avoids
-    // an exit 101 panic and refuses cleanly as a missing root at
-    // exit 2.
-    match std::fs::create_dir_all(&dir) {
-        Ok(()) => {
-            std::fs::write(dir.join("note.md"), "a\u{2014}b").unwrap();
-            let result = scan_tree(&dir);
-            assert_eq!(result.status, 1, "{}", result.stderr);
-            assert!(result.stdout.contains("em dash U+2014 count 1"));
-        }
-        Err(err)
-            if err.kind() == std::io::ErrorKind::PermissionDenied
-                || err.raw_os_error() == Some(libc::EILSEQ) =>
-        {
-            let result = scan_tree(&dir);
-            assert_eq!(result.status, 2, "{}", result.stderr);
-            assert!(result.stderr.contains("scan error"), "{}", result.stderr);
-        }
-        Err(err) => panic!("unexpected create_dir_all failure: {err}"),
-    }
-}
-
-#[test]
-fn codepoint_scan_counts_an_en_dash() {
-    let dir = temp_dir("en-dash");
-    std::fs::write(dir.join("note.md"), "a\u{2013}b").unwrap();
-    let result = scan_tree(&dir);
-    assert_eq!(result.status, 1);
-    assert!(result.stdout.contains("en dash U+2013 count 1"));
-    assert!(result.stdout.contains("em dash U+2014 count 0"));
-}
-
-#[test]
-fn codepoint_scan_scans_a_root_under_an_excluded_ancestor() {
-    let dir = temp_dir("excluded-ancestor").join("venv").join("tree");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("note.md"), "a\u{2014}b").unwrap();
-    let result = scan_tree(&dir);
-    assert_eq!(result.status, 1);
-    assert!(result.stdout.contains("em dash U+2014 count 1"));
-    assert!(result.stdout.contains("en dash U+2013 count 0"));
-}
-
-#[test]
-fn codepoint_scan_skips_excluded_dirs_below_the_root() {
-    let dir = temp_dir("excluded-dirs");
-    let cache = dir.join("build");
-    std::fs::create_dir_all(&cache).unwrap();
-    std::fs::write(cache.join("note.md"), "a\u{2014}b").unwrap();
-    std::fs::write(dir.join("clean.md"), "clean").unwrap();
-    let result = scan_tree(&dir);
-    assert_eq!(result.status, 0);
-    assert!(result.stdout.contains("em dash U+2014 count 0"));
-    assert!(result.stdout.contains("en dash U+2013 count 0"));
-}
-
-#[test]
 fn contract_obligations_carry_their_substance() {
     let text = read("CONTRACT.md");
     for phrase in [
@@ -585,114 +561,586 @@ fn contract_obligations_carry_their_substance() {
         "0 of 100 until a full cycle",
         "no real trace and no real transcript",
         "SHA-256 digest of the part above the marked line",
+        "Obligation SY-35 covers",
     ] {
         assert!(text.contains(phrase), "{phrase}");
     }
 }
 
 #[test]
-fn codepoint_scan_fails_loudly_on_undecodable_input() {
-    let dir = temp_dir("undecodable");
-    std::fs::write(dir.join("note.md"), b"\xff\xfe not utf-8").unwrap();
-    let result = scan_tree(&dir);
-    assert_eq!(result.status, 2);
-    assert!(result.stderr.contains("note.md"));
-}
+fn roadmap_and_manifest_versions_and_test_census_stay_in_sync() {
+    let roadmap = read("ROADMAP.md");
+    assert!(roadmap.starts_with("# Switchyard roadmap\n"));
+    assert!(roadmap.contains("v1.0.0"));
+    for slice in ["SY-S1", "SY-S2", "SY-S3", "SY-S4", "SY-S5"] {
+        assert!(roadmap.contains(slice), "ROADMAP.md missing {slice}");
+    }
 
-#[test]
-fn codepoint_scan_refuses_a_root_that_does_not_stand() {
-    // The scanner's module doc names a scan root that does not
-    // stand as a scan error at exit 2, one of its four deliberate
-    // differences from the setup scanner, which exited 0 with
-    // zero counts there. The pin drives the built scanner at a
-    // root that is never created, so it fails on any form that
-    // falls back to a default root and reports zero counts, and
-    // on any form that panics on the missing root at exit 101.
-    let dir = temp_dir("missing-root").join("no-such-root");
-    let result = scan_tree(&dir);
-    assert_eq!(result.status, 2);
-    let root = dir.display().to_string();
-    assert!(
-        result
-            .stderr
+    let extract_version = |manifest: &str| -> String {
+        manifest
             .lines()
-            .any(|line| line.contains("scan error") && line.contains(&root)),
-        "{}",
-        result.stderr
+            .find_map(|line| {
+                let rest = line.trim().strip_prefix("version = \"")?;
+                rest.strip_suffix('"').map(str::to_string)
+            })
+            .expect("manifest must declare version")
+    };
+    assert!(!root().join("bindings/pyproject.toml").exists());
+    let root_version = extract_version(&read("Cargo.toml"));
+    let bindings_version = extract_version(&read("bindings/Cargo.toml"));
+    let pyproject_version = extract_version(&read("pyproject.toml"));
+    let init_py = read("python/switchyard/__init__.py");
+    let py_version = init_py
+        .lines()
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("__version__ = \"")?;
+            rest.strip_suffix('"').map(str::to_string)
+        })
+        .expect("python/switchyard/__init__.py must declare __version__");
+    assert_eq!(root_version, "1.0.0");
+    assert_eq!(root_version, bindings_version);
+    assert_eq!(root_version, pyproject_version);
+    assert_eq!(root_version, py_version);
+
+    let scan_tests = read("crates/codepoint_scan/tests/scan.rs")
+        .lines()
+        .filter(|line| line.trim() == "#[test]")
+        .count();
+    assert_eq!(scan_tests, 16);
+
+    let mut root_tests = 0usize;
+    for file in [
+        "src/lib.rs",
+        "src/cli.rs",
+        "tests/leases_block_json.rs",
+        "tests/ports_env_seed.rs",
+        "tests/queue.rs",
+        "tests/queue_fixtures.rs",
+        "tests/repo_and_doctor.rs",
+        "tests/routing.rs",
+        "tests/setup.rs",
+        "tests/switchyard.rs",
+    ] {
+        root_tests += read(file)
+            .lines()
+            .filter(|line| line.trim() == "#[test]")
+            .count();
+    }
+    let workspace_total = root_tests + scan_tests;
+
+    let py_smoke = read("tests/test_binding_smoke.py");
+    let py_count = py_smoke
+        .lines()
+        .filter(|line| line.starts_with("def test_"))
+        .count();
+    let readme = read("README.md");
+    let status = status_section(&readme);
+    let expected_census = format!(
+        "The Rust workspace suite carries {workspace_total} tests across {root_tests} root switchyard-ai tests and {scan_tests} codepoint_scan tests, and the Python binding smoke test carries {py_count},"
+    );
+    assert!(
+        status.contains(&expected_census),
+        "README.md test census drifted from {expected_census}"
     );
 }
 
 #[test]
-fn codepoint_scan_counts_a_dash_in_a_file_with_no_suffix() {
-    let dir = temp_dir("no-suffix");
-    std::fs::write(dir.join("LICENSE"), "a\u{2014}b").unwrap();
-    let result = scan_tree(&dir);
-    assert_eq!(result.status, 1);
-    assert!(result.stdout.contains("em dash U+2014 count 1"));
-    assert!(result.stdout.contains("en dash U+2013 count 0"));
+fn workspace_and_package_manifests_satisfy_sy35() {
+    let root_cargo = read("Cargo.toml");
+    for needle in [
+        "members = [\".\", \"crates/codepoint_scan\", \"bindings\"]",
+        "default-members = [\".\", \"crates/codepoint_scan\"]",
+        "resolver = \"2\"",
+        "name = \"switchyard-ai\"",
+        "version = \"1.0.0\"",
+        "rust-version = \"1.89\"",
+        "default-run = \"switchyard\"",
+        "readme = \"README.md\"",
+        "repository = \"https://github.com/david-engelmann/switchyard\"",
+        "homepage = \"https://github.com/david-engelmann/switchyard\"",
+        "documentation = \"https://docs.rs/switchyard-ai\"",
+        "[lib]\nname = \"switchyard\"\npath = \"src/lib.rs\"",
+        "[[bin]]\nname = \"switchyard\"\npath = \"src/bin/switchyard.rs\"",
+        "[profile.release]\nstrip = \"symbols\"",
+        "[package.metadata.binstall]",
+        "pkg-url = \"{ repo }/releases/download/v{ version }/switchyard-v{ version }-{ target }.tar.gz\"",
+        "bin-dir = \"switchyard\"",
+        "pkg-fmt = \"tgz\"",
+    ] {
+        assert!(root_cargo.contains(needle), "Cargo.toml missing {needle}");
+    }
+    assert_eq!(
+        root_cargo.matches("[[bin]]").count(),
+        1,
+        "root Cargo.toml must declare only the switchyard binary"
+    );
+    assert!(!root_cargo.contains("src/bin/codepoint_scan.rs"));
+    assert!(!root_cargo.contains("windows"));
+    assert!(!root().join("src/bin/codepoint_scan.rs").exists());
+    for excluded in [
+        "\"AGENTS.md\"",
+        "\"CONTRACT.md\"",
+        "\"ROADMAP.md\"",
+        "\"CHANGELOG.md\"",
+        "\"Dockerfile\"",
+        "\".dockerignore\"",
+        "\"pyproject.toml\"",
+        "\".github/**\"",
+        "\"bindings/**\"",
+        "\"crates/**\"",
+        "\"examples/**\"",
+        "\"python/**\"",
+        "\"tests/**\"",
+    ] {
+        assert!(
+            root_cargo.contains(excluded),
+            "Cargo.toml exclude missing {excluded}"
+        );
+    }
+
+    let gitignore = read(".gitignore");
+    for entry in [".mypy_cache/", ".pytest_cache/", ".venv-binding/"] {
+        assert!(
+            gitignore.lines().any(|line| line.trim() == entry),
+            ".gitignore missing {entry}"
+        );
+    }
+
+    let scan_cargo = read("crates/codepoint_scan/Cargo.toml");
+    assert!(scan_cargo.contains("name = \"codepoint_scan\""));
+    assert!(scan_cargo.contains("version = \"0.1.0\""));
+    assert!(scan_cargo.contains("publish = false"));
+    assert!(root().join("crates/codepoint_scan/src/main.rs").is_file());
+    assert!(root().join("crates/codepoint_scan/tests/scan.rs").is_file());
+
+    let bind_cargo = read("bindings/Cargo.toml");
+    assert!(bind_cargo.contains("version = \"1.0.0\""));
+    assert!(bind_cargo.contains("publish = false"));
+    assert!(bind_cargo.contains("rust-version = \"1.89\""));
+    assert!(bind_cargo.contains("[lib]\nname = \"_switchyard\"\ncrate-type = [\"cdylib\"]"));
+    assert!(bind_cargo.contains("switchyard-core = { package = \"switchyard-ai\", path = \"..\" }"));
+    assert!(bind_cargo.contains("extension-module = [\"pyo3/extension-module\"]"));
+
+    let pyproject = read("pyproject.toml");
+    for needle in [
+        "name = \"switchyard-ai\"",
+        "version = \"1.0.0\"",
+        "license = { file = \"LICENSE\" }",
+        "requires-python = \">=3.9\"",
+        "\"Operating System :: MacOS\"",
+        "\"Operating System :: POSIX :: Linux\"",
+        "\"Programming Language :: Python :: 3.9\"",
+        "\"Programming Language :: Python :: 3.13\"",
+        "\"Typing :: Typed\"",
+        "[project.urls]",
+        "manifest-path = \"bindings/Cargo.toml\"",
+        "module-name = \"switchyard._switchyard\"",
+        "python-source = \"python\"",
+        "features = [\"extension-module\"]",
+        "include = [{ path = \"LICENSE\", format = [\"sdist\", \"wheel\"] }]",
+    ] {
+        assert!(
+            pyproject.contains(needle),
+            "pyproject.toml missing {needle}"
+        );
+    }
+    assert!(!pyproject.contains("Microsoft :: Windows"));
 }
 
 #[test]
-fn codepoint_scan_counts_a_dash_in_an_uppercase_suffix_file() {
-    let dir = temp_dir("upper-suffix");
-    std::fs::write(dir.join("UPPER.MD"), "a\u{2014}b").unwrap();
-    let result = scan_tree(&dir);
-    assert_eq!(result.status, 1);
-    assert!(result.stdout.contains("em dash U+2014 count 1"));
-    assert!(result.stdout.contains("en dash U+2013 count 0"));
+fn pep561_type_stubs_cover_public_python_surface() {
+    let py_typed = root().join("python/switchyard/py.typed");
+    assert!(py_typed.is_file(), "python/switchyard/py.typed missing");
+    assert_eq!(std::fs::read(&py_typed).unwrap().len(), 0);
+    assert!(root().join("tests/typecheck_switchyard.py").is_file());
+
+    let pyi = read("python/switchyard/__init__.pyi");
+    let init_py = read("python/switchyard/__init__.py");
+    assert!(pyi.contains("StrPath: TypeAlias = str | os.PathLike[str]"));
+    assert!(init_py.contains("StrPath = Union[str, os.PathLike[str]]"));
+    assert!(pyi.contains("TransportCallable: TypeAlias = Callable[[str], str]"));
+    assert!(init_py.contains("TransportCallable = Callable[[str], str]"));
+    assert!(pyi.contains("ClaimOutcomeDict: TypeAlias = RecordDict | WaitDict"));
+    assert!(init_py.contains("ClaimOutcomeDict = Union[RecordDict, WaitDict]"));
+    assert!(pyi.contains("__version__: str"));
+
+    for fn_name in [
+        "init",
+        "claim",
+        "claim_profile",
+        "claim_routed",
+        "renew",
+        "release",
+        "release_with_report",
+        "status",
+        "doctor",
+        "list",
+        "queue",
+    ] {
+        assert!(
+            pyi.contains(&format!("def {fn_name}(")),
+            "__init__.pyi missing def {fn_name}"
+        );
+    }
+    for td_name in [
+        "PortPoolDict",
+        "RecordDict",
+        "WaitDict",
+        "RenewReportDict",
+        "ReleaseReportDict",
+        "DoctorIssueDict",
+        "DoctorReportDict",
+        "StatusReportDict",
+    ] {
+        assert!(
+            pyi.contains(&format!("class {td_name}(")),
+            "__init__.pyi missing TypedDict {td_name}"
+        );
+        assert!(
+            init_py.contains(&format!("class {td_name}(")),
+            "__init__.py missing TypedDict {td_name}"
+        );
+    }
+    for exc_name in [
+        "SwitchyardError",
+        "RefusalError",
+        "NotInitialisedError",
+        "CorruptRegistryError",
+        "InvalidNameError",
+    ] {
+        assert!(
+            pyi.contains(&format!("class {exc_name}(")),
+            "__init__.pyi missing exception {exc_name}"
+        );
+    }
 }
 
 #[test]
-fn codepoint_scan_skips_a_file_with_an_uppercase_binary_suffix() {
-    let dir = temp_dir("upper-binary");
-    std::fs::write(dir.join("FAKE.PNG"), "a\u{2014}b").unwrap();
-    let result = scan_tree(&dir);
-    assert_eq!(result.status, 0);
-    assert!(result.stdout.contains("em dash U+2014 count 0"));
-    assert!(result.stdout.contains("en dash U+2013 count 0"));
+fn dockerfile_and_changelog_satisfy_sy35() {
+    let dockerfile = read("Dockerfile");
+    for needle in [
+        "FROM rust:1.91.1-bookworm AS builder",
+        "cargo build --release --locked --bin switchyard",
+        "strip /src/target/release/switchyard",
+        "FROM debian:bookworm-slim",
+        "ca-certificates",
+        " git",
+        "rm -rf /var/lib/apt/lists/*",
+        "useradd --uid 65532",
+        "USER 65532:65532",
+        "WORKDIR /work",
+        "ENTRYPOINT [\"switchyard\"]",
+    ] {
+        assert!(dockerfile.contains(needle), "Dockerfile missing {needle}");
+    }
+    let dockerignore = read(".dockerignore");
+    for entry in [
+        "target",
+        ".git",
+        ".venv*",
+        "dist",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+    ] {
+        assert!(
+            dockerignore.lines().any(|line| line.trim() == entry),
+            ".dockerignore missing {entry}"
+        );
+    }
+    let changelog = read("CHANGELOG.md");
+    assert!(changelog.starts_with("# Changelog\n"));
+    assert!(changelog.contains("## 1.0.0"));
 }
 
-#[test]
-fn codepoint_scan_reports_a_failed_output_write_at_exit_2() {
-    use std::process::Stdio;
-    // Recorded correction under SY-26 for macOS gate parity: remove
-    // the Linux-only cfg gate so Linux and macOS run the exact same
-    // test count, driving /dev/full where present (Linux ENOSPC) and
-    // falling back to a closed pipe where /dev/full is absent (macOS
-    // ENOENT or seatbelt EPERM).
-    let broken_stdout = match std::fs::OpenOptions::new().write(true).open("/dev/full") {
-        Ok(full) => Stdio::from(full),
-        Err(exc)
-            if exc.kind() == std::io::ErrorKind::NotFound
-                || exc.kind() == std::io::ErrorKind::PermissionDenied =>
-        {
-            let (reader, writer) = std::io::pipe().unwrap();
-            drop(reader);
-            Stdio::from(writer)
-        }
-        Err(exc) => panic!("unexpected /dev/full open failure: {exc}"),
+fn release_workflow_holds(text: &str) -> Result<(), String> {
+    let Some((header, _)) = text.split_once("\njobs:\n") else {
+        return Err("missing jobs: section".to_string());
     };
-    let output = Command::new(env!("CARGO_BIN_EXE_codepoint_scan"))
-        .arg(root())
-        .stdout(broken_stdout)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("cannot write the scan output"), "{stderr}");
+    let header_lines: Vec<&str> = header
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    if !header_lines.contains(&"permissions:") || !header_lines.contains(&"contents: read") {
+        return Err("missing top-level read-only contents permission".to_string());
+    }
+    if !header_lines.contains(&"concurrency:")
+        || !header_lines.contains(&"group: release-${{ inputs.tag || github.ref_name }}")
+        || !header_lines.contains(&"cancel-in-progress: false")
+    {
+        return Err("missing tag-scoped non-cancelling concurrency group".to_string());
+    }
+    for line in &header_lines {
+        if line.contains(": write") || line.contains("write-all") {
+            return Err(format!("elevated top-level permission line: {line}"));
+        }
+    }
+    for req_trigger in ["tags:", "- \"v*\"", "workflow_dispatch:", "tag:"] {
+        if !header_lines.contains(&req_trigger) {
+            return Err(format!("missing trigger element {req_trigger}"));
+        }
+    }
+
+    let active_lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let mut pinned_third_party = 0usize;
+    for line in &active_lines {
+        if line.contains("write-all") {
+            return Err(format!("write-all permission forbidden: {line}"));
+        }
+        let unbulleted = line.strip_prefix("- ").unwrap_or(line);
+        if let Some(rest) = unbulleted.strip_prefix("if:") {
+            let normalized = rest
+                .trim()
+                .trim_matches(|c| c == '\'' || c == '"')
+                .to_lowercase();
+            if normalized == "false" {
+                return Err(format!("disabled job or step: {line}"));
+            }
+        }
+        if let Some(raw_uses) = unbulleted.strip_prefix("uses:") {
+            let spec = raw_uses.split('#').next().unwrap_or("").trim();
+            if !spec.starts_with("actions/") {
+                let Some((_, pin)) = spec.split_once('@') else {
+                    return Err(format!("unpinned third-party action: {line}"));
+                };
+                if pin.len() != 40
+                    || !pin
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(format!(
+                        "third-party action must pin 40-char commit SHA: {line}"
+                    ));
+                }
+                pinned_third_party += 1;
+            }
+        }
+    }
+    if pinned_third_party < 12 {
+        return Err(format!(
+            "expected at least 12 SHA-pinned third-party uses, saw {pinned_third_party}"
+        ));
+    }
+
+    let required_jobs = [
+        "verify",
+        "binaries",
+        "wheels",
+        "sdist",
+        "publish-docker",
+        "github-release",
+        "publish-crates",
+        "publish-pypi",
+    ];
+    for job in &required_jobs {
+        if job_section(text, job).is_empty() {
+            return Err(format!("missing job {job}"));
+        }
+    }
+    for ro_job in ["verify", "binaries", "wheels", "sdist", "publish-crates"] {
+        let sec = job_section(text, ro_job);
+        let ro_lines: Vec<&str> = sec
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        if !ro_lines.contains(&"permissions:") || !ro_lines.contains(&"contents: read") {
+            return Err(format!("read-only job {ro_job} missing contents: read"));
+        }
+        for line in &ro_lines {
+            if line.contains(": write") {
+                return Err(format!(
+                    "read-only job {ro_job} carries write permission: {line}"
+                ));
+            }
+        }
+    }
+
+    let verify_sec = job_section(text, "verify");
+    if !verify_sec.contains("outputs:")
+        || !verify_sec.contains("commit_sha: ${{ steps.verify_meta.outputs.commit_sha }}")
+    {
+        return Err("verify job must export steps.verify_meta.outputs.commit_sha".to_string());
+    }
+    let verify_ref = "ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}";
+    verify_job_checkouts(text, &["verify"], 1, Some(verify_ref))?;
+
+    let downstream_jobs = [
+        "binaries",
+        "wheels",
+        "sdist",
+        "publish-docker",
+        "github-release",
+        "publish-crates",
+        "publish-pypi",
+    ];
+    verify_job_checkouts(text, &downstream_jobs, 5, Some(verify_ref))?;
+    for checkout_job in [
+        "binaries",
+        "wheels",
+        "sdist",
+        "publish-docker",
+        "publish-crates",
+    ] {
+        let sec = job_section(text, checkout_job);
+        if !sec.contains("EXPECTED_SHA: ${{ needs.verify.outputs.commit_sha }}")
+            || !sec.contains("test \"$(git rev-parse --verify HEAD)\" = \"$EXPECTED_SHA\"")
+        {
+            return Err(format!(
+                "downstream job {checkout_job} must verify HEAD against needs.verify.outputs.commit_sha"
+            ));
+        }
+    }
+
+    let bin_sec = job_section(text, "binaries");
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ] {
+        if !bin_sec.contains(target) {
+            return Err(format!("binaries matrix missing {target}"));
+        }
+    }
+    if bin_sec.contains("windows") {
+        return Err("binaries matrix must remain Unix-only".to_string());
+    }
+    if !bin_sec.contains("newline=\"\\n\"") {
+        return Err("binaries .sha256 write must enforce LF newline".to_string());
+    }
+
+    let wheels_sec = job_section(text, "wheels");
+    let wheel_targets = wheels_sec
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("target: ") && !line.contains("${{"))
+        .count();
+    if wheel_targets != 4
+        || !wheels_sec.contains("target: x86_64")
+        || !wheels_sec.contains("target: aarch64")
+        || wheels_sec.contains("windows")
+    {
+        return Err(format!(
+            "expected 4 Unix wheel matrix targets, saw {wheel_targets}"
+        ));
+    }
+
+    let sdist_sec = job_section(text, "sdist");
+    if !sdist_sec.contains("python/switchyard/py.typed")
+        || !sdist_sec.contains("python/switchyard/__init__.pyi")
+    {
+        return Err("sdist job must verify py.typed and __init__.pyi in archive".to_string());
+    }
+
+    let docker_sec = job_section(text, "publish-docker");
+    if !docker_sec.contains("needs: [verify]") {
+        return Err("publish-docker must depend only on [verify]".to_string());
+    }
+    if docker_sec.contains("publish-crates") || docker_sec.contains("publish-pypi") {
+        return Err("publish-docker must not depend on crates or pypi".to_string());
+    }
+    let gh_sec = job_section(text, "github-release");
+    if !gh_sec.contains("needs: [verify, binaries, wheels, sdist]") {
+        return Err(
+            "github-release must depend only on [verify, binaries, wheels, sdist]".to_string(),
+        );
+    }
+    if gh_sec.contains("publish-crates") || gh_sec.contains("publish-pypi") {
+        return Err("github-release must not depend on crates or pypi".to_string());
+    }
+    if !gh_sec.contains("SHA256SUMS.txt") || !gh_sec.contains("newline=\"\\n\"") {
+        return Err("github-release must generate LF-terminated SHA256SUMS.txt".to_string());
+    }
+    let pypi_sec = job_section(text, "publish-pypi");
+    if !pypi_sec.contains("skip-existing: true") {
+        return Err("publish-pypi must enable skip-existing: true".to_string());
+    }
+    Ok(())
 }
 
 #[test]
-fn codepoint_scan_reports_a_closed_pipe_output_write_at_exit_2() {
-    use std::process::Stdio;
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    let output = Command::new(env!("CARGO_BIN_EXE_codepoint_scan"))
-        .arg(root())
-        .stdout(Stdio::from(writer))
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("cannot write the scan output"), "{stderr}");
+fn release_workflow_carries_sy35_jobs_and_credential_hygiene() {
+    let text = read(".github/workflows/release.yml");
+    if let Err(reason) = release_workflow_holds(&text) {
+        panic!("release.yml failed SY-35 check, {reason}");
+    }
+    let no_top_perms = text.replacen("permissions:\n  contents: read\n\n", "", 1);
+    assert!(release_workflow_holds(&no_top_perms).is_err());
+    let no_concurrency = text.replacen(
+        "concurrency:\n  group: release-${{ inputs.tag || github.ref_name }}\n  cancel-in-progress: false\n\n",
+        "",
+        1,
+    );
+    assert!(release_workflow_holds(&no_concurrency).is_err());
+    let cancelling_concurrency =
+        text.replacen("cancel-in-progress: false", "cancel-in-progress: true", 1);
+    assert!(release_workflow_holds(&cancelling_concurrency).is_err());
+    let unpinned_checkout_ref = text.replacen(
+        "          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}\n",
+        "",
+        1,
+    );
+    assert!(release_workflow_holds(&unpinned_checkout_ref).is_err());
+    let tainted_checkout_ref = text.replacen(
+        "          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}\n",
+        "          ref: ${{ needs.verify.outputs.commit_sha }}\n",
+        1,
+    );
+    assert!(release_workflow_holds(&tainted_checkout_ref).is_err());
+    let missing_sha_guard = text.replacen(
+        "          EXPECTED_SHA: ${{ needs.verify.outputs.commit_sha }}\n",
+        "",
+        1,
+    );
+    assert!(release_workflow_holds(&missing_sha_guard).is_err());
+    let write_top_perms = text.replacen(
+        "permissions:\n  contents: read",
+        "permissions:\n  contents: write",
+        1,
+    );
+    assert!(release_workflow_holds(&write_top_perms).is_err());
+    let elevated_verify = text.replacen(
+        "  verify:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read",
+        "  verify:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write",
+        1,
+    );
+    assert!(release_workflow_holds(&elevated_verify).is_err());
+    let missing_persist = text.replacen("          persist-credentials: false\n", "", 1);
+    assert!(release_workflow_holds(&missing_persist).is_err());
+    let coupled_gh = text.replace(
+        "  github-release:\n    needs: [verify, binaries, wheels, sdist]",
+        "  github-release:\n    needs: [verify, binaries, wheels, sdist, publish-crates]",
+    );
+    assert!(release_workflow_holds(&coupled_gh).is_err());
+    let unpinned_rust = text.replacen(
+        "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+        "dtolnay/rust-toolchain@stable",
+        1,
+    );
+    assert!(release_workflow_holds(&unpinned_rust).is_err());
+    let unpinned_maturin = text.replacen(
+        "PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b",
+        "PyO3/maturin-action@v1",
+        1,
+    );
+    assert!(release_workflow_holds(&unpinned_maturin).is_err());
+    let dropped_intel_mac = text.replace("x86_64-apple-darwin", "removed-target");
+    assert!(release_workflow_holds(&dropped_intel_mac).is_err());
+
+    assert!(job_section(&text, "verify").contains("refs/tags/{target_tag}^{{commit}}"));
+    assert!(job_section(&text, "publish-docker").contains("ghcr.io/david-engelmann/switchyard"));
+    assert!(job_section(&text, "publish-docker").contains("linux/amd64,linux/arm64"));
+    assert!(job_section(&text, "publish-crates")
+        .contains("https://index.crates.io/sw/it/switchyard-ai"));
+    assert!(
+        job_section(&text, "publish-crates").contains("cargo publish --locked -p switchyard-ai")
+    );
+    assert!(job_section(&text, "publish-pypi")
+        .contains("pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"));
 }
