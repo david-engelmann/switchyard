@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use switchyard::{ENV_NAME, LOCK_NAME, REGISTRY_NAME, WORKTREES_NAME};
@@ -39,6 +40,22 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// The harness-owned global git configuration, written once per
+/// test process. Git detaches background auto-maintenance by
+/// default, and the housekeeping rewrites files under .git while
+/// it runs, which races the whole-tree snapshots the
+/// changes-nothing pins compare. The configuration disables
+/// maintenance and automatic garbage collection, so no detached
+/// housekeeping ever runs on a fixture repository.
+fn git_config_global() -> &'static Path {
+    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let path = temp_dir("git-config").join("gitconfig");
+        std::fs::write(&path, "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n").unwrap();
+        path
+    })
+}
+
 fn run_cli(args: &[&str]) -> (i32, String, String) {
     run_cli_full(args, &[], None)
 }
@@ -46,6 +63,7 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
 fn run_cli_full(args: &[&str], env: &[(&str, &str)], cwd: Option<&Path>) -> (i32, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_switchyard"));
     command.args(args);
+    command.env("GIT_CONFIG_GLOBAL", git_config_global());
     for (key, value) in env {
         command.env(key, value);
     }
@@ -92,6 +110,7 @@ fn git_in(cwd: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .output()
         .unwrap();
     assert_eq!(
