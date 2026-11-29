@@ -489,7 +489,7 @@ fn ci_gate_parser_rejects_a_job_disabled_with_if_false() {
 }
 
 // SY-S5 recorded mechanical relocation (amended Obligation S2,
-// Obligation SY-35): the 13 standalone scanner edge-case pins that
+// Obligation SY-35): the 15 standalone scanner edge-case pins that
 // drove `env!("CARGO_BIN_EXE_codepoint_scan")` moved into
 // `crates/codepoint_scan/tests/scan.rs` alongside the isolated
 // `codepoint_scan` crate, while `codepoint_scan_reports_zero_for_repo_tree`
