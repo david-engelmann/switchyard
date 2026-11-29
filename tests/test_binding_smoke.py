@@ -1292,6 +1292,93 @@ def test_s4_docstrings_inclusive_bounds_profile_routed_block_timeout_and_sigint_
     assert (tmp_path / "stack" / "worktrees" / "sigint-furnished").is_dir()
 
 
+def test_block_claim_sigint_during_the_furnishing_poll_returns_the_record(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import threading
+    import time
+
+    def wait_until_queued(target_stack, agent_name, stop_event, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not stop_event.is_set():
+            if any(w["agent"] == agent_name for w in switchyard.queue(target_stack)):
+                return True
+            time.sleep(0.02)
+        return False
+
+    # A source repo with enough files that furnishing a worktree
+    # from it takes real time, so the poll step that furnishes the
+    # waiting claim runs for a wide window once it starts.
+    src = tmp_path / "src"
+    src.mkdir()
+    subprocess.run(["git", "-C", str(src), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(
+        ["git", "-C", str(src), "config", "user.email", "py@example.invalid"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(src), "config", "user.name", "py"],
+        check=True,
+    )
+    for index in range(1200):
+        (src / f"file-{index:04}.txt").write_text(f"seed content {index}\n")
+    subprocess.run(["git", "-C", str(src), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(src), "commit", "-q", "-m", "seed"], check=True)
+
+    stack = str(tmp_path / "stack")
+    switchyard.init(stack, range_count=2, from_repo=str(src))
+    switchyard.claim(stack, "holder-one")
+    switchyard.claim(stack, "second-holder")
+
+    agent = "sigint-during-poll"
+    worktree = tmp_path / "stack" / "worktrees" / agent
+    stop = threading.Event()
+    claim_done = threading.Event()
+
+    def release_then_signal_inside_the_poll():
+        if not wait_until_queued(stack, agent, stop):
+            return
+        switchyard.release(stack, "second-holder")
+        # The waiting claim furnishes itself inside its next
+        # detached poll step, and the first outward sign of that
+        # step is this agent's worktree directory appearing. Send
+        # the SIGINT the moment it appears, while the poll step is
+        # still checking out the tree and publishing, so the
+        # signal lands inside the poll step by construction and
+        # never in a poll sleep where the standing interrupt check
+        # would settle it first.
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline and not claim_done.is_set():
+            if worktree.is_dir():
+                os.kill(os.getpid(), signal.SIGINT)
+                return
+            time.sleep(0.001)
+
+    thread = threading.Thread(target=release_then_signal_inside_the_poll)
+    thread.start()
+    try:
+        record = switchyard.claim(
+            stack,
+            agent,
+            wait=True,
+            wait_for=60,
+            block=True,
+            poll_ms=5000,
+            ttl=120,
+        )
+        claim_done.set()
+    finally:
+        claim_done.set()
+        stop.set()
+        try:
+            thread.join(timeout=10.0)
+        except KeyboardInterrupt:
+            thread.join(timeout=10.0)
+    assert record["agent"] == agent
+    assert worktree.is_dir()
+    assert agent in [entry["agent"] for entry in switchyard.list(stack)]
+    assert switchyard.queue(stack) == []
 
 
 def test_v1_0_0_version_exports_and_pep561_stub_parity(tmp_path):
