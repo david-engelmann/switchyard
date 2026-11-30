@@ -4,17 +4,17 @@ Switchyard furnishes the box. It gives every parallel agent its own branch, port
 
 ## Post-100 release arc for v1.0.0
 
-Five post-100 engineering slices carry switchyard from its Round 100 baseline to the public v1.0.0 release while preserving every landed registry, routing log, and queue log contract.
+Five post-100 engineering slices have landed since the Round 100 baseline, carrying switchyard to its public v1.0.0 release while preserving every landed registry, routing log, and queue log contract.
 
-Slice SY-S1 establishes multi-platform gate parity on Linux and macOS, enforces the empty waits rejection of obligation SY-18, bounds git pipe drains against orphaned grandchildren, adds sync_all crash durability to registry publication, migrates file locking to the Rust standard library File.lock primitive, and adds repeatable --judge-arg support with raw operating system path preservation.
+Slice SY-S1 established multi-platform gate parity on Linux and macOS, enforced the empty waits rejection of obligation SY-18, bounded git pipe drains against orphaned grandchildren, added sync_all crash durability to registry publication, migrated file locking to the Rust standard library File.lock primitive, and added repeatable --judge-arg support with raw operating system path preservation. Landed as pull request 202 at merge commit b9be681d.
 
-Slice SY-S2 adds offline local repository attachment through init --from with detached HEAD worktree fanout and switchyard-config.json, non-destructive release workflows through --keep-branch and --safe, and stack health inspection and recovery through doctor and doctor --fix.
+Slice SY-S2 added offline local repository attachment through init --from with detached HEAD worktree fanout and switchyard-config.json, non-destructive release workflows through --keep-branch and --safe, and stack health inspection and recovery through doctor and doctor --fix. Landed as pull request 203 at merge commit c5f01628.
 
-Slice SY-S3 adds IPv4 and IPv6 loopback host port probing through --probe-ports across both direct claims and release offers, enriched .env.switchyard convenience variables with protected --env-template overrides, and symlink-safe .worktreeinclude seed file copying verified by SHA-256 digest.
+Slice SY-S3 added IPv4 and IPv6 loopback host port probing through --probe-ports across both direct claims and release offers, enriched .env.switchyard convenience variables with protected --env-template overrides, and symlink-safe .worktreeinclude seed file copying verified by SHA-256 digest. Landed as pull request 204 at merge commit 1a4b9f3e.
 
-Slice SY-S4 adds quarantine-safe expiring claim leases through --ttl and renew that move dirty expired worktrees into expired/ with zero data loss and record events in switchyard-claims.jsonl, async-signal-safe blocking queue waits through --wait --block, structured --json output and agent status inspection, and an offline-testable reference judge script.
+Slice SY-S4 added quarantine-safe expiring claim leases through --ttl and renew that move dirty expired worktrees into expired/ with zero data loss and record events in switchyard-claims.jsonl, async-signal-safe blocking queue waits through --wait --block, structured --json output and agent status inspection, and an offline-testable reference judge script. Landed as pull request 205 at merge commit 8e326c87. A later repair drained a pending signal on the binding's furnished return path, closing the race where a SIGINT landing during the final poll step raised at the claim call site despite the furnished record. Landed as pull request 209 at merge commit 1a38d311.
 
-Slice SY-S5 isolates codepoint_scan into an unpublished workspace crate, finalises the switchyard-ai crates.io and PyPI packaging with root pyproject.toml and strict Python type stubs, and ships the v1.0.0 release workflow.
+Slice SY-S5 isolated codepoint_scan into an unpublished workspace crate, finalised the switchyard-ai crates.io and PyPI packaging with root pyproject.toml and strict Python type stubs, and shipped the v1.0.0 release workflow. Landed as pull request 207 at merge commit 3f069329. The v1.0.0 tag is the one step of this slice still to be cut, and the release workflow's publish legs run for the first time at that tag.
 
 ## Decision models and the offline transport boundary
 
