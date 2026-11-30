@@ -244,7 +244,19 @@ fn finish_waiting_claim(
             .detach(|| switchyard_core::poll_wait_step(stack, agent, false))
             .map_err(to_py_error)?;
         match step {
-            PollWaitStep::Claimed(record) => return record_dict(py, &record),
+            PollWaitStep::Claimed(record) => {
+                // A Python signal that arrived while this poll step
+                // furnished the claim stands pending against the
+                // interpreter and would raise at the call boundary
+                // in place of the record. The claim stands
+                // furnished, so the pending signal is drained by
+                // this closing check and the record is returned,
+                // the same precedence a furnished claim holds over
+                // a pending interrupt in check_python_interrupt.
+                match py.check_signals() {
+                    Ok(()) | Err(_) => return record_dict(py, &record),
+                }
+            }
             PollWaitStep::StillWaiting => continue,
             PollWaitStep::Gone => {
                 return Err(RefusalError::new_err(format!(
