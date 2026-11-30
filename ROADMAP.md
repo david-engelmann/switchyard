@@ -4,7 +4,7 @@ Switchyard furnishes the box. It gives every parallel agent its own branch, port
 
 ## Post-100 release arc for v1.0.0
 
-Five post-100 engineering slices carry switchyard from its Round 100 baseline to the public v1.0.0 release while preserving every landed registry, routing log, and queue log contract.
+Five post-100 engineering slices have landed since the Round 100 baseline, carrying switchyard to its public v1.0.0 release while preserving every landed registry, routing log, and queue log contract.
 
 Slice SY-S1 established multi-platform gate parity on Linux and macOS, enforced the empty waits rejection of obligation SY-18, bounded git pipe drains against orphaned grandchildren, added sync_all crash durability to registry publication, migrated file locking to the Rust standard library File.lock primitive, and added repeatable --judge-arg support with raw operating system path preservation. Landed as pull request 202 at merge commit b9be681d.
 
