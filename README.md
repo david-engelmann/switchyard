@@ -46,7 +46,7 @@ alpha  switchyard/alpha  20000-20009  switchyard_alpha  worktrees/alpha
 beta   switchyard/beta   20010-20029  switchyard_beta   worktrees/beta 
 ```
 
-Each worktree carries its own `.env.switchyard` with `PORT`, `DATABASE_URL`, and one `SWITCHYARD_PORT_N` line per drawn port. `./switchyard/target/debug/switchyard release alpha --stack ./demo-stack` removes the worktree and the branch and returns the range to the pool.
+Each worktree carries its own `.env.switchyard` with `PORT`, `DATABASE_URL`, and one `SWITCHYARD_PORT_N` line per drawn port, up to `SWITCHYARD_PORT_39`. `./switchyard/target/debug/switchyard release alpha --stack ./demo-stack` removes the worktree and the branch and returns the range to the pool.
 
 ## Scope and boundaries
 
@@ -54,11 +54,11 @@ Each worktree carries its own `.env.switchyard` with `PORT`, `DATABASE_URL`, and
 |---|---|
 | Create a worktree on a fresh branch, draw port ranges, derive a database name, and write an env file in one locked operation | Start, supervise, or stop any process inside the worktrees it furnishes |
 | Keep every claim and wait in one registry file that `list` and `status` read back | Run a network service or share one stack beyond the callers on its filesystem |
-| Queue a claim whose draw is not free and furnish it when a release frees enough ranges | Split one claim's draw across ranges that are not all free |
-| Bound claims with `--ttl` leases and sweep expired ones at the next locked command, keeping the branch and moving a dirty worktree aside | Expire a claim on a background timer, or expire a claim that carries no lease |
+| Queue a claim that carries `--wait` when its draw is not free, and furnish it when a release frees enough ranges | Split one claim's draw across ranges that are not all free |
+| Bound claims with `--ttl` leases and sweep expired ones at the next lock-taking mutation, keeping the branch and moving a dirty worktree aside | Expire a claim on a background timer, or expire a claim that carries no lease |
 | Route a claim described in prose through one judge command the operator names | Ship a remote model client or hold credentials |
 | Probe loopback ports on IPv4 and IPv6 before drawing a range when asked | Hold a kernel reservation on a port after the probe |
-| Refuse uncommitted or unmerged work on `release --safe` | Protect uncommitted work on a bare `release`, which deletes the worktree |
+| Refuse uncommitted, untracked, or unmerged work on `release --safe` | Check gitignored files or the env file on `release --safe`, or protect any work on a bare `release`, which deletes the worktree |
 
 ## Related repos
 

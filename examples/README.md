@@ -24,6 +24,6 @@ database switchyard_epsilon
 env file worktrees/epsilon/.env.switchyard
 ```
 
-The judge picked the standard profile for four servers, so the claim drew two ranges even though the declared default was lean. Each consultation appends one line to `switchyard-routing.jsonl` in the stack, naming the verdict, the profile allocated, and any fallback.
+The judge picked the standard profile for four servers, so the claim drew two ranges even though the declared default was lean. Each routed claim consultation appends one line to `switchyard-routing.jsonl` in the stack, naming the verdict, the profile allocated, and any fallback.
 
 The routed claim walkthrough in the README [Usage](../README.md#routed-claims-and-the-offline-reference-judge) section passes the same judge.
