@@ -1,0 +1,34 @@
+# Switchyard documentation
+
+This page maps where each part of switchyard is documented. [CONTRACT.md](../CONTRACT.md) is the specification, and where any other page and the contract differ, the contract wins.
+
+## Start here
+
+| Page | What it covers |
+|---|---|
+| [README, Run it](../README.md#run-it) | A fresh clone, a build, and two agents furnished side by side with the output they print |
+| [README, Install](../README.md#install) | The install routes for the command line, the Python package, and the container image |
+| [README, Quickstart](../README.md#quickstart) | One stack, one claim, the live table, and a release |
+
+## Using switchyard
+
+| Page | What it covers |
+|---|---|
+| [Profiles](../README.md#profiles) | How a declared profile draws one, two, or four port ranges |
+| [The wait queue](../README.md#the-wait-queue) | Claims that wait for ranges, offer order, and wait bounds |
+| [Routed claims and the offline reference judge](../README.md#routed-claims-and-the-offline-reference-judge) | Describing a job in prose and letting a judge command pick the profile |
+| [Local repositories, port probing, env templates, and doctor](../README.md#local-repositories-port-probing-env-templates-and-doctor) | Attaching a local repository, seed files, loopback probing, safe release, and stack repair |
+| [Claim leases, blocking waits, JSON output, status, and completions](../README.md#claim-leases-blocking-waits-json-output-status-and-completions) | Expiring leases, blocking waits, JSON output, read-only status, and shell completions |
+| [The Python binding](../README.md#the-python-binding) | The `switchyard` Python package, its functions, and its error types |
+| [examples/](../examples/README.md) | The offline reference judge and a routed claim run against it |
+
+The command line also documents itself. `switchyard --help` lists every command and option.
+
+## Reference
+
+| Page | What it covers |
+|---|---|
+| [CONTRACT.md](../CONTRACT.md) | Every obligation the code is held to, including the registry, config, and log formats |
+| [python/switchyard/__init__.pyi](../python/switchyard/__init__.pyi) | The typed signatures of the Python package |
+| [CHANGELOG.md](../CHANGELOG.md) | What changed in each version |
+| [README, Status](../README.md#status) | What works, what does not, and what is not built |
