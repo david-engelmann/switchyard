@@ -13,6 +13,71 @@ AGENT  BRANCH            PORTS        DATABASE          WORKTREE
 alpha  switchyard/alpha  20000-20009  switchyard_alpha  worktrees/alpha
 ```
 
+## Run it
+
+Clone the repository, build it, and furnish two agents side by side in a fresh stack next to the clone. The plain claim draws one range of ten ports and the standard profile draws two, so the agents never share a port, a branch, or a database name.
+
+```sh
+git clone https://github.com/david-engelmann/switchyard.git
+cd switchyard
+cargo build --quiet
+cd ..
+./switchyard/target/debug/switchyard init --stack ./demo-stack > /dev/null
+./switchyard/target/debug/switchyard claim alpha --stack ./demo-stack
+./switchyard/target/debug/switchyard claim beta --stack ./demo-stack --profile standard
+./switchyard/target/debug/switchyard list --stack ./demo-stack
+```
+
+```text
+claimed alpha
+branch switchyard/alpha
+worktree worktrees/alpha
+ports 20000-20009
+database switchyard_alpha
+env file worktrees/alpha/.env.switchyard
+claimed beta
+branch switchyard/beta
+worktree worktrees/beta
+ports 20010-20029
+database switchyard_beta
+env file worktrees/beta/.env.switchyard
+AGENT  BRANCH            PORTS        DATABASE          WORKTREE       
+alpha  switchyard/alpha  20000-20009  switchyard_alpha  worktrees/alpha
+beta   switchyard/beta   20010-20029  switchyard_beta   worktrees/beta 
+```
+
+Each worktree carries its own `.env.switchyard` with `PORT`, `DATABASE_URL`, and one `SWITCHYARD_PORT_N` line per drawn port, up to `SWITCHYARD_PORT_39`. `./switchyard/target/debug/switchyard release alpha --stack ./demo-stack` removes the worktree and the branch and returns the range to the pool.
+
+## Scope and boundaries
+
+| switchyard does | switchyard does not |
+|---|---|
+| Create a worktree on a fresh branch, draw port ranges, derive a database name, and write an env file in one locked operation | Start, supervise, or stop any process inside the worktrees it furnishes |
+| Keep every claim and wait in one registry file that `list` and `status` read back | Run a network service or share one stack beyond the callers on its filesystem |
+| Queue a claim that carries `--wait` when its draw is not free, and furnish it when a release frees enough ranges | Split one claim's draw across ranges that are not all free |
+| Bound claims with `--ttl` leases and sweep expired ones at the next lock-taking mutation, keeping the branch and moving a dirty worktree aside | Expire a claim on a background timer, or expire a claim that carries no lease |
+| Route a claim described in prose through one judge command the operator names | Ship a remote model client or hold credentials |
+| Probe loopback ports on IPv4 and IPv6 before drawing a range when asked | Hold a kernel reservation on a port after the probe |
+| Refuse uncommitted, untracked, or unmerged work on `release --safe` | Check gitignored files or the env file on `release --safe`, or protect any work on a bare `release`, which deletes the worktree |
+
+## Related repos
+
+These tools sit beside switchyard, each one a separate tool for running agents on one machine.
+
+- [mayflybox](https://github.com/david-engelmann/mayflybox) runs one command in a disposable directory with a scrubbed environment and the network off by default.
+- [wayside](https://github.com/david-engelmann/wayside) snapshots the working state of an agent session so a run can resume, fork, or rewind.
+- [dibs](https://github.com/david-engelmann/dibs) lets parallel agents claim tasks from one backlog with expiring leases.
+- [arvin](https://github.com/david-engelmann/arvin) keeps a run's tools, budget, and sandbox only while the run keeps proving progress.
+- [ironpost](https://github.com/david-engelmann/ironpost) allows, denies, or rewrites an agent's shell, file, and network calls by rule.
+- [nightlatch](https://github.com/david-engelmann/nightlatch) brokers secrets as scoped, expiring tokens so the real key never reaches the agent process.
+
+## Docs
+
+- [docs/README.md](docs/README.md) maps every documentation surface in the repository.
+- [examples/](examples/README.md) covers the offline reference judge and a routed claim run against it.
+- [CONTRACT.md](CONTRACT.md) is the specification every behaviour is held to.
+- [CHANGELOG.md](CHANGELOG.md) records what changed in each version.
+
 ## Install
 
 Install the `switchyard` command line from crates.io with Cargo or from prebuilt Unix release archives with `cargo-binstall`.
