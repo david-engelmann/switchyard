@@ -74,7 +74,9 @@ These tools sit beside switchyard, each one a separate tool for running agents o
 ## Docs
 
 - [docs/README.md](docs/README.md) maps every documentation surface in the repository.
-- [examples/](examples/README.md) covers the offline reference judge and a routed claim run against it.
+- [docs/GUIDE.md](docs/GUIDE.md) walks through status, doctor, leases, and the wait queue with captured output.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) records one furnishing run of examples/benchmark_furnish.sh.
+- [examples/](examples/README.md) covers the offline reference judge, a routed claim run against it, and the furnishing benchmark.
 - [CONTRACT.md](CONTRACT.md) is the specification every behaviour is held to.
 - [CHANGELOG.md](CHANGELOG.md) records what changed in each version.
 

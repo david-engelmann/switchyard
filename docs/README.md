@@ -19,8 +19,10 @@ This page maps where each part of switchyard is documented. [CONTRACT.md](../CON
 | [Routed claims and the offline reference judge](../README.md#routed-claims-and-the-offline-reference-judge) | Describing a job in prose and letting a judge command pick the profile |
 | [Local repositories, port probing, env templates, and doctor](../README.md#local-repositories-port-probing-env-templates-and-doctor) | Attaching a local repository, seed files, loopback probing, safe release, and stack repair |
 | [Claim leases, blocking waits, JSON output, status, and completions](../README.md#claim-leases-blocking-waits-json-output-status-and-completions) | Expiring leases, blocking waits, JSON output, read-only status, and shell completions |
+| [GUIDE.md](GUIDE.md) | Status, doctor, leases, and the wait queue, with captured output |
+| [BENCHMARKS.md](BENCHMARKS.md) | One furnishing run of examples/benchmark_furnish.sh |
 | [The Python binding](../README.md#the-python-binding) | The `switchyard` Python package, its functions, and its error types |
-| [examples/](../examples/README.md) | The offline reference judge and a routed claim run against it |
+| [examples/](../examples/README.md) | The offline reference judge, a routed claim run against it, and the furnishing benchmark |
 
 The command line also documents itself. `switchyard --help` lists every command and option.
 

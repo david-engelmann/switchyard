@@ -27,3 +27,15 @@ env file worktrees/epsilon/.env.switchyard
 The judge picked the standard profile for four servers, so the claim drew two ranges even though the declared default was lean. Each routed claim consultation appends one line to `switchyard-routing.jsonl` in the stack, naming the verdict, the profile allocated, and any fallback.
 
 The routed claim walkthrough in the README [Usage](../README.md#routed-claims-and-the-offline-reference-judge) section passes the same judge.
+
+## benchmark_furnish.sh
+
+[benchmark_furnish.sh](benchmark_furnish.sh) initialises a fresh stack, claims a count of agents, prints the live table, and releases them. It prints elapsed seconds for the claims and for the releases. The default count is 8, which fits in the default pool of 16 ranges.
+
+Run from the root of a clone after `cargo build`. The stack path must not already exist.
+
+```sh
+./examples/benchmark_furnish.sh 8 ../furnish-bench-stack
+```
+
+The numbers from one run on this head are recorded in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md).
