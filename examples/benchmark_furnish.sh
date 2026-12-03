@@ -16,13 +16,14 @@ if [ ! -x "$bin" ]; then
   exit 1
 fi
 case "$count" in
-  ''|*[!0-9]*|0)
-    echo "error: count must be a positive integer" >&2
+  ''|*[!0-9]*)
+    echo "error: count must be an integer from 1 to 16" >&2
     exit 1
     ;;
 esac
-if [ "$count" -gt 16 ]; then
-  echo "error: count $count is larger than the default pool of 16 ranges" >&2
+count=$((10#$count))
+if [ "$count" -lt 1 ] || [ "$count" -gt 16 ]; then
+  echo "error: count must be an integer from 1 to 16" >&2
   exit 1
 fi
 if [ -e "$stack" ]; then

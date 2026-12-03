@@ -2,7 +2,7 @@
 
 This page walks through status, doctor, leases, and the wait queue with output captured on this head. The [README Run it](../README.md#run-it) section is the 30-second first run. `switchyard --help` lists every command and option. [CONTRACT.md](../CONTRACT.md) is the specification, and where this page and the contract differ, the contract wins.
 
-The commands were run from the root of a clone after `cargo build`, using the debug binary. Timestamps and the absolute stack path belong to this run. A later run prints its own.
+The commands were run from the root of a clone after `cargo build`, using the debug binary. Timestamps belong to this run. The absolute stack paths in the captured output were replaced with a synthetic path. A later run prints its own path.
 
 ## A stack, a claim, status, and doctor
 
@@ -15,7 +15,7 @@ The commands were run from the root of a clone after `cargo build`, using the de
 ```
 
 ```text
-initialised stack at /Users/david/bg/grokbot-fleet/gb-runs/guide-stack
+initialised stack at /tmp/guide-stack
 port pool 16 ranges of 10 ports from 20000
 claimed alpha
 branch switchyard/alpha
@@ -94,7 +94,7 @@ A claim whose draw is not free refuses unless it carries `--wait`. This run uses
 ```
 
 ```text
-initialised stack at /Users/david/bg/grokbot-fleet/gb-runs/small-stack
+initialised stack at /tmp/small-stack
 port pool 1 ranges of 10 ports from 20000
 claimed gamma
 branch switchyard/gamma

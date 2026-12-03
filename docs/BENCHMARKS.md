@@ -16,14 +16,14 @@ The script initialises the stack, claims each agent, prints the live table, and 
 
 ## One run
 
-This run used the debug binary `target/debug/switchyard` (switchyard 1.0.0) built with cargo 1.100.0 and rustc 1.100.0 on Darwin arm64.
+This run used the debug binary `target/debug/switchyard` (switchyard 1.0.0) built with cargo 1.100.0 and rustc 1.100.0 on Darwin arm64. The absolute stack path in the command and in the captured output was replaced with a synthetic path.
 
 ```sh
-./examples/benchmark_furnish.sh 8 /Users/david/bg/grokbot-fleet/gb-runs/furnish-bench-stack
+./examples/benchmark_furnish.sh 8 /tmp/furnish-bench-stack
 ```
 
 ```text
-initialised stack at /Users/david/bg/grokbot-fleet/gb-runs/furnish-bench-stack
+initialised stack at /tmp/furnish-bench-stack
 port pool 16 ranges of 10 ports from 20000
 claimed 8
 claim_elapsed_seconds 3.794855
