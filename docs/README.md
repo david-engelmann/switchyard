@@ -2,11 +2,20 @@
 
 This page maps where each part of switchyard is documented. [CONTRACT.md](../CONTRACT.md) is the specification, and where any other page and the contract differ, the contract wins.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="media/switchyard-run-it-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="media/switchyard-run-it-light.svg">
+    <img alt="switchyard Run it claims and list, captured from the documented commands" src="media/switchyard-run-it-light.svg" width="880">
+  </picture>
+</p>
+
 ## Start here
 
 | Page | What it covers |
 |---|---|
 | [README, Run it](../README.md#run-it) | A fresh clone, a build, and two agents furnished side by side with the output they print |
+| [media/switchyard-run-it-light.svg](media/switchyard-run-it-light.svg) | Captured output of the Run it claims and list |
 | [README, Install](../README.md#install) | The install routes for the command line, the Python package, and the container image |
 | [README, Quickstart](../README.md#quickstart) | One stack, one claim, the live table, and a release |
 

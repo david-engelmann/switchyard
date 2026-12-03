@@ -2,6 +2,14 @@
 
 This page walks through status, doctor, leases, and the wait queue with output captured on this head. The [README Run it](../README.md#run-it) section is the 30-second first run. `switchyard --help` lists every command and option. [CONTRACT.md](../CONTRACT.md) is the specification, and where this page and the contract differ, the contract wins.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="media/switchyard-run-it-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="media/switchyard-run-it-light.svg">
+    <img alt="switchyard Run it claims and list, captured from the documented commands" src="media/switchyard-run-it-light.svg" width="880">
+  </picture>
+</p>
+
 The commands were run from the root of a clone after `cargo build`, using the debug binary. Timestamps belong to this run. The absolute stack paths in the captured output were replaced with a synthetic path. A later run prints its own path.
 
 ## A stack, a claim, status, and doctor
