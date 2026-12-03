@@ -1381,6 +1381,83 @@ def test_block_claim_sigint_during_the_furnishing_poll_returns_the_record(tmp_pa
     assert switchyard.queue(stack) == []
 
 
+def test_block_claim_sigint_during_immediate_furnishing_returns_the_record(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import threading
+    import time
+
+    # Stage a 1,200-file synthetic tree so immediate furnishing under
+    # wait=True, block=True takes real time and opens a wide window to
+    # deliver SIGINT before finish_waiting_claim hits its immediate
+    # Claim return arm.
+    src = tmp_path / "src"
+    src.mkdir()
+    subprocess.run(["git", "-C", str(src), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(
+        ["git", "-C", str(src), "config", "user.email", "py@example.invalid"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(src), "config", "user.name", "py"],
+        check=True,
+    )
+    for index in range(1200):
+        (src / f"file-{index:04}.txt").write_text(f"seed content {index}\n")
+    subprocess.run(["git", "-C", str(src), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(src), "commit", "-q", "-m", "seed"], check=True)
+
+    stack = str(tmp_path / "stack")
+    switchyard.init(stack, range_count=2, from_repo=str(src))
+
+    agent = "sigint-during-immediate"
+    worktree = tmp_path / "stack" / "worktrees" / agent
+    claim_done = threading.Event()
+    sigint_sent = threading.Event()
+
+    def signal_inside_initial_furnishing():
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline and not claim_done.is_set():
+            if worktree.is_dir():
+                sigint_sent.set()
+                os.kill(os.getpid(), signal.SIGINT)
+                return
+            time.sleep(0.001)
+
+    thread = threading.Thread(target=signal_inside_initial_furnishing)
+    thread.start()
+    try:
+        record = switchyard.claim(
+            stack,
+            agent,
+            wait=True,
+            wait_for=60,
+            block=True,
+            poll_ms=5000,
+            ttl=120,
+        )
+        claim_done.set()
+    finally:
+        claim_done.set()
+        try:
+            thread.join(timeout=10.0)
+        except KeyboardInterrupt:
+            thread.join(timeout=10.0)
+
+    assert sigint_sent.is_set()
+    assert record["agent"] == agent
+    assert worktree.is_dir()
+    assert agent in [entry["agent"] for entry in switchyard.list(stack)]
+    assert switchyard.queue(stack) == []
+
+    # Draining the furnishing-window signal must leave Python's SIGINT
+    # handler intact so a post-return signal still raises normally.
+    with pytest.raises(KeyboardInterrupt):
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.01)
+
+
 def test_v1_0_0_version_exports_and_pep561_stub_parity(tmp_path):
     import ast
     import inspect

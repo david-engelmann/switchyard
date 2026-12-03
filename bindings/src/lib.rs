@@ -230,7 +230,15 @@ fn finish_waiting_claim(
         return outcome_dict(py, &outcome);
     }
     if let ClaimOutcome::Claim(record) = outcome {
-        return record_dict(py, &record);
+        // A Python signal that arrived while initial furnishing ran
+        // stands pending against the interpreter and would raise at
+        // the call boundary in place of the record. The claim stands
+        // furnished, so the pending signal is drained by this closing
+        // check and the record is returned, matching the Claimed poll
+        // arm and check_python_interrupt.
+        match py.check_signals() {
+            Ok(()) | Err(_) => return record_dict(py, &record),
+        }
     }
     loop {
         if let Some(settled) = check_python_interrupt(py, stack, agent) {
