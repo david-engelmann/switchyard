@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="404" viewBox="0 0 880 404" role="img" aria-label="switchyard Run it claims and list, captured from the documented commands">
+<title>switchyard Run it claims and list, captured from the documented commands</title>
+<rect width="880" height="404" rx="8" fill="#161616" stroke="#3a3a3a" stroke-width="1"/>
+<rect width="880" height="8" rx="8" fill="#2a2a2a"/>
+<text font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" xml:space="preserve">
+<tspan x="16" y="32" fill="#7dce8a">$ ./switchyard/target/debug/switchyard claim alpha --stack ./demo-stack</tspan>
+<tspan x="16" y="52" fill="#7dce8a">$ ./switchyard/target/debug/switchyard claim beta --stack ./demo-stack --profile standard</tspan>
+<tspan x="16" y="72" fill="#7dce8a">$ ./switchyard/target/debug/switchyard list --stack ./demo-stack</tspan>
+<tspan x="16" y="92" fill="#e8e8e8">claimed alpha</tspan>
+<tspan x="16" y="112" fill="#e8e8e8">branch switchyard/alpha</tspan>
+<tspan x="16" y="132" fill="#e8e8e8">worktree worktrees/alpha</tspan>
+<tspan x="16" y="152" fill="#e8e8e8">ports 20000-20009</tspan>
+<tspan x="16" y="172" fill="#e8e8e8">database switchyard_alpha</tspan>
+<tspan x="16" y="192" fill="#e8e8e8">env file worktrees/alpha/.env.switchyard</tspan>
+<tspan x="16" y="212" fill="#e8e8e8">claimed beta</tspan>
+<tspan x="16" y="232" fill="#e8e8e8">branch switchyard/beta</tspan>
+<tspan x="16" y="252" fill="#e8e8e8">worktree worktrees/beta</tspan>
+<tspan x="16" y="272" fill="#e8e8e8">ports 20010-20029</tspan>
+<tspan x="16" y="292" fill="#e8e8e8">database switchyard_beta</tspan>
+<tspan x="16" y="312" fill="#e8e8e8">env file worktrees/beta/.env.switchyard</tspan>
+<tspan x="16" y="332" fill="#e8e8e8">AGENT  BRANCH            PORTS        DATABASE          WORKTREE       </tspan>
+<tspan x="16" y="352" fill="#e8e8e8">alpha  switchyard/alpha  20000-20009  switchyard_alpha  worktrees/alpha</tspan>
+<tspan x="16" y="372" fill="#e8e8e8">beta   switchyard/beta   20010-20029  switchyard_beta   worktrees/beta </tspan>
+</text>
+</svg>
