@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use switchyard::{
     claim, claim_profile, claim_routed, init_stack, load_registry, profile_named, release,
@@ -20,6 +21,11 @@ use switchyard::{
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
+    git_config_global();
+    make_temp_dir(tag)
+}
+
+fn make_temp_dir(tag: &str) -> PathBuf {
     let number = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
         "switchyard-routing-test-{}-{number}-{tag}",
@@ -28,6 +34,41 @@ fn temp_dir(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// The harness-owned global git configuration, written once per
+/// test process. This suite otherwise runs its git work with no
+/// harness configuration standing over it, so a caller's own
+/// global configuration reaches every fixture repository
+/// untouched, and git's detached background auto-maintenance can
+/// rewrite files under .git while a test runs. The configuration
+/// disables maintenance and automatic garbage collection, so no
+/// detached housekeeping ever runs on a fixture repository, and
+/// standing it as the global configuration closes the caller's
+/// configuration out of the fixture repositories. This suite
+/// drives git work through child processes and through the
+/// library in this process, so the writer delivers the
+/// configuration both ways at once. It returns the path for the
+/// spawn seats to set on their commands, and it stands the
+/// variable in the process environment as it writes the file,
+/// because the library builds the environment of its git children
+/// from the calling environment. temp_dir invokes the writer
+/// before it hands out a root, and every stack in this suite
+/// stands under a temp_dir root, so the variable stands before
+/// any stack is built and before any in-process library call can
+/// reach git. The writer takes its own directory from the raw
+/// constructor under temp_dir, so the invocation at the head
+/// of temp_dir never re-enters this lock. This file is its own
+/// integration test crate, so it carries its own copy of the
+/// writer tests/switchyard.rs and tests/queue.rs carry.
+fn git_config_global() -> &'static Path {
+    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let path = make_temp_dir("git-config").join("gitconfig");
+        std::fs::write(&path, "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n").unwrap();
+        std::env::set_var("GIT_CONFIG_GLOBAL", &path);
+        path
+    })
 }
 
 fn stack_with(tag: &str, start: i128, range_size: i128, range_count: i128) -> PathBuf {
@@ -811,6 +852,7 @@ fn silence_and_malformed_and_transport_land_on_the_default_under_their_classes()
 
 fn run_cli(args: &[&str]) -> (i32, String, String) {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args(args)
         .output()
         .unwrap();
@@ -1172,6 +1214,7 @@ fn a_judge_command_receives_repeatable_judge_args_in_order() {
         ),
     );
     let raw_out = std::process::Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .arg("claim")
         .arg("epsilon")
         .arg("--stack")
@@ -1210,6 +1253,7 @@ fn sigterm_during_judge_pipe_drain_after_parent_exit_stops_the_grandchild() {
         ),
     );
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .arg("claim")
         .arg("alpha")
         .arg("--stack")
