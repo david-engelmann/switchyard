@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use switchyard::{
@@ -50,12 +51,43 @@ fn temp_dir(tag: &str) -> TempDir {
     TempDir(dir)
 }
 
+/// The harness-owned global git configuration, written once per
+/// test process. Git detaches background auto-maintenance by
+/// default, and the housekeeping rewrites files under .git while
+/// it runs, which races the whole-tree snapshots the
+/// changes-nothing pins in this file compare. The configuration
+/// disables maintenance and automatic garbage collection, so no
+/// detached housekeeping ever runs on a fixture repository. This
+/// suite drives git work through child processes and through the
+/// library in this process, so the writer delivers the
+/// configuration both ways at once. It returns the path for the
+/// spawn seats to set on their commands, and it stands the
+/// variable in the process environment as it writes the file,
+/// because the library builds the environment of its git children
+/// from the calling environment. This file is its own integration
+/// test crate, so it carries its own copy of the writer
+/// tests/switchyard.rs and tests/queue.rs carry. The directory
+/// stands for the life of the process, so its TempDir guard is
+/// forgotten rather than dropped.
+fn git_config_global() -> &'static Path {
+    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let holder = temp_dir("git-config");
+        let path = holder.join("gitconfig");
+        std::fs::write(&path, "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n").unwrap();
+        std::env::set_var("GIT_CONFIG_GLOBAL", &path);
+        std::mem::forget(holder);
+        path
+    })
+}
+
 fn run_cli(args: &[&str]) -> (i32, String, String) {
     run_cli_env(args, &[])
 }
 
 fn run_cli_env(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_switchyard"));
+    cmd.env("GIT_CONFIG_GLOBAL", git_config_global());
     cmd.env_remove("SWITCHYARD_STACK");
     cmd.args(args);
     for (k, v) in env {
@@ -74,6 +106,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .output()
         .unwrap();
     assert_eq!(
@@ -730,6 +763,7 @@ fn blocking_wait_wakes_on_release_times_out_without_ghost_wait_and_handles_signa
 
     // 2. Spawn blocking waiter (`blocker`), wait until queued, then release `holder` -> exits 0 with claim!
     let blocker = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args([
             "claim",
             "blocker",
@@ -805,6 +839,7 @@ fn blocking_wait_wakes_on_release_times_out_without_ghost_wait_and_handles_signa
         (libc::SIGTERM, 143, "sigterm-waiter"),
     ] {
         let child = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+            .env("GIT_CONFIG_GLOBAL", git_config_global())
             .args([
                 "claim",
                 agent_name,
@@ -859,6 +894,7 @@ fn blocking_wait_wakes_on_release_times_out_without_ghost_wait_and_handles_signa
     //     records `sigterm-handoff` (zero extra sleep), proving `BlockingSignalGuard` stands before
     //     the initial claim envelope so `save_registry` never races `SIG_DFL`!
     let handoff_child = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args([
             "claim",
             "sigterm-handoff",
@@ -909,6 +945,7 @@ fn blocking_wait_wakes_on_release_times_out_without_ghost_wait_and_handles_signa
     let (code, _, err) = run_cli(&["claim", "foreign-wait", "--wait", "--stack", &stack_str]);
     assert_eq!(code, 0, "{err}");
     let dup_wait_child = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args([
             "claim",
             "foreign-wait",
@@ -963,6 +1000,7 @@ fn blocking_wait_wakes_on_release_times_out_without_ghost_wait_and_handles_signa
         marker
     );
     let mid_child = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args([
             "claim",
             "mid-consult",
@@ -1016,6 +1054,7 @@ fn blocking_wait_wakes_on_release_times_out_without_ghost_wait_and_handles_signa
     //    `--wait --block --poll-ms 4000` AND `SIGINT` arrives before wakeup, both `cancel_wait_only`
     //    and the live CLI preserve the live claim & worktree and exit 0!
     let raced = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args([
             "claim",
             "raced",
@@ -2185,6 +2224,7 @@ fn status_detached_unresolvable_doctor_issue_keys_and_cli_profile_routed_blockin
     // 3. CLI `--profile ... --wait --block --ttl` AND `--describe ... --wait --block --ttl`!
     // Currently `alpha` holds 1 of 2 ranges; `standard` needs 2 ranges, so `prof-block` waits until `alpha` releases!
     let prof_child = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args([
             "claim",
             "prof-block",
@@ -2234,6 +2274,7 @@ fn status_detached_unresolvable_doctor_issue_keys_and_cli_profile_routed_blockin
 
     // Now `prof-block` holds both ranges (20000..=20019). Spawn routed `--describe ... --wait --block --ttl`!
     let routed_child = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args([
             "claim",
             "routed-block",
@@ -2314,6 +2355,7 @@ fn status_detached_unresolvable_doctor_issue_keys_and_cli_profile_routed_blockin
             _ => vec!["doctor", "--fix", "--json", "--stack", &ord_str],
         };
         let status = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+            .env("GIT_CONFIG_GLOBAL", git_config_global())
             .args(&argv)
             .stdout(Stdio::from(writer))
             .stderr(Stdio::from(writer_err))
