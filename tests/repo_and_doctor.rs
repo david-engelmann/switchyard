@@ -1901,11 +1901,24 @@ fn symlink_env_smudge_filters_ignored_orphans_judge_arg_safe_corrupt_config_rout
     fs::create_dir_all(&fake_home).unwrap();
     let filter_marker = base.join("filter-ran.marker");
     let quoted_filter_marker = shell_single_quote(&filter_marker);
+    let filter_config = format!(
+        "[filter \"lfs\"]\n\tsmudge = /bin/sh -c 'echo smudge >> {quoted_filter_marker}; exit 1'\n\tprocess = /bin/sh -c 'echo process >> {quoted_filter_marker}; exit 1'\n\trequired = true\n"
+    );
+    fs::write(fake_home.join(".gitconfig"), &filter_config).unwrap();
+    // The two spawns below name a global configuration of their
+    // own rather than the harness file, because a named global
+    // configuration replaces the one the fake home selects, so the
+    // harness file would keep the failing filters from ever
+    // reaching the subprocesses and the neutralization would stand
+    // unexercised. The fixture file carries the maintenance
+    // settings the harness file carries and then the same filter
+    // definitions, so the filters stand in the global configuration
+    // the subprocesses actually read while no detached
+    // housekeeping runs.
+    let fixture_global = base.join("fixture-gitconfig");
     fs::write(
-        fake_home.join(".gitconfig"),
-        format!(
-            "[filter \"lfs\"]\n\tsmudge = /bin/sh -c 'echo smudge >> {quoted_filter_marker}; exit 1'\n\tprocess = /bin/sh -c 'echo process >> {quoted_filter_marker}; exit 1'\n\trequired = true\n"
-        ),
+        &fixture_global,
+        format!("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n{filter_config}"),
     )
     .unwrap();
 
@@ -1940,7 +1953,7 @@ fn symlink_env_smudge_filters_ignored_orphans_judge_arg_safe_corrupt_config_rout
 
     let lfs_stack = base.join("lfs-stack");
     let lfs_out = Command::new(env!("CARGO_BIN_EXE_switchyard"))
-        .env("GIT_CONFIG_GLOBAL", git_config_global())
+        .env("GIT_CONFIG_GLOBAL", &fixture_global)
         .args([
             "init",
             "--stack",
@@ -1964,7 +1977,7 @@ fn symlink_env_smudge_filters_ignored_orphans_judge_arg_safe_corrupt_config_rout
     );
 
     let lfs_claim = Command::new(env!("CARGO_BIN_EXE_switchyard"))
-        .env("GIT_CONFIG_GLOBAL", git_config_global())
+        .env("GIT_CONFIG_GLOBAL", &fixture_global)
         .args([
             "claim",
             "lfs-agent",
