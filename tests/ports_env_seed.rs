@@ -14,6 +14,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use switchyard::{
     claim_profile_with_prober, claim_routed_waiting_with_options, claim_routed_with_options,
@@ -54,8 +55,39 @@ fn temp_dir(tag: &str) -> TempDir {
     TempDir(dir)
 }
 
+/// The harness-owned global git configuration, written once per
+/// test process. Git detaches background auto-maintenance by
+/// default, and the housekeeping rewrites files under .git while
+/// it runs, which races the whole-tree snapshots the
+/// changes-nothing pins in this file compare. The configuration
+/// disables maintenance and automatic garbage collection, so no
+/// detached housekeeping ever runs on a fixture repository. This
+/// suite drives git work through child processes and through the
+/// library in this process, so the writer delivers the
+/// configuration both ways at once. It returns the path for the
+/// spawn seats to set on their commands, and it stands the
+/// variable in the process environment as it writes the file,
+/// because the library builds the environment of its git children
+/// from the calling environment. This file is its own integration
+/// test crate, so it carries its own copy of the writer
+/// tests/switchyard.rs and tests/queue.rs carry. The directory
+/// stands for the life of the process, so its TempDir guard is
+/// forgotten rather than dropped.
+fn git_config_global() -> &'static Path {
+    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let holder = temp_dir("git-config");
+        let path = holder.join("gitconfig");
+        std::fs::write(&path, "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n").unwrap();
+        std::env::set_var("GIT_CONFIG_GLOBAL", &path);
+        std::mem::forget(holder);
+        path
+    })
+}
+
 fn run_cli(args: &[&str]) -> (i32, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args(args)
         .output()
         .unwrap();
@@ -71,6 +103,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .output()
         .unwrap();
     assert_eq!(
@@ -89,6 +122,7 @@ fn git_code(cwd: &Path, args: &[&str]) -> i32 {
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .output()
         .unwrap()
         .status
@@ -2193,6 +2227,7 @@ fn cli_scoping_help_and_non_utf8_env_template_pins() {
     if fs::write(&raw_tpl_path, b"CUSTOM_PORT={{port_0}}\n").is_ok() {
         let raw_stack = tmp.join("raw_tpl_stack");
         let output = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+            .env("GIT_CONFIG_GLOBAL", git_config_global())
             .arg("init")
             .arg("--stack")
             .arg(&raw_stack)
