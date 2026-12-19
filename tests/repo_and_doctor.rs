@@ -38,6 +38,11 @@ impl Drop for TempDir {
 }
 
 fn temp_dir(tag: &str) -> TempDir {
+    git_config_global();
+    make_temp_dir(tag)
+}
+
+fn make_temp_dir(tag: &str) -> TempDir {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
         "switchyard-s2-test-{}-{n}-{tag}",
@@ -61,15 +66,21 @@ fn temp_dir(tag: &str) -> TempDir {
 /// spawn seats to set on their commands, and it stands the
 /// variable in the process environment as it writes the file,
 /// because the library builds the environment of its git children
-/// from the calling environment. This file is its own integration
-/// test crate, so it carries its own copy of the writer
-/// tests/switchyard.rs and tests/queue.rs carry. The directory
-/// stands for the life of the process, so its TempDir guard is
-/// forgotten rather than dropped.
+/// from the calling environment. temp_dir invokes the writer
+/// before it hands out a root, and every stack in this suite
+/// stands under a temp_dir root, so the variable stands before
+/// any stack is built and before any in-process library call can
+/// reach git. The writer takes its own directory from the raw
+/// constructor under temp_dir, so the invocation at the head
+/// of temp_dir never re-enters this lock. This file is its own
+/// integration test crate, so it carries its own copy of the
+/// writer tests/switchyard.rs and tests/queue.rs carry. The
+/// directory stands for the life of the process, so its TempDir
+/// guard is forgotten rather than dropped.
 fn git_config_global() -> &'static Path {
     static CONFIG: OnceLock<PathBuf> = OnceLock::new();
     CONFIG.get_or_init(|| {
-        let holder = temp_dir("git-config");
+        let holder = make_temp_dir("git-config");
         let path = holder.join("gitconfig");
         std::fs::write(&path, "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n").unwrap();
         std::env::set_var("GIT_CONFIG_GLOBAL", &path);
