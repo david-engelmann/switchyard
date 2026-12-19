@@ -12,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use switchyard::{
     CONFIG_NAME, EMPTY_HOOKS_NAME, ENV_NAME, LOCK_NAME, REGISTRY_NAME, REPO_NAME, ROUTING_LOG_NAME,
@@ -47,12 +48,43 @@ fn temp_dir(tag: &str) -> TempDir {
     TempDir(dir)
 }
 
+/// The harness-owned global git configuration, written once per
+/// test process. Git detaches background auto-maintenance by
+/// default, and the housekeeping rewrites files under .git while
+/// it runs, which races the whole-tree snapshots the
+/// changes-nothing pins in this file compare. The configuration
+/// disables maintenance and automatic garbage collection, so no
+/// detached housekeeping ever runs on a fixture repository. This
+/// suite drives git work through child processes and through the
+/// library in this process, so the writer delivers the
+/// configuration both ways at once. It returns the path for the
+/// spawn seats to set on their commands, and it stands the
+/// variable in the process environment as it writes the file,
+/// because the library builds the environment of its git children
+/// from the calling environment. This file is its own integration
+/// test crate, so it carries its own copy of the writer
+/// tests/switchyard.rs and tests/queue.rs carry. The directory
+/// stands for the life of the process, so its TempDir guard is
+/// forgotten rather than dropped.
+fn git_config_global() -> &'static Path {
+    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let holder = temp_dir("git-config");
+        let path = holder.join("gitconfig");
+        std::fs::write(&path, "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n").unwrap();
+        std::env::set_var("GIT_CONFIG_GLOBAL", &path);
+        std::mem::forget(holder);
+        path
+    })
+}
+
 fn shell_single_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
 fn run_cli(args: &[&str]) -> (i32, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args(args)
         .output()
         .unwrap();
@@ -68,6 +100,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .output()
         .unwrap();
     assert_eq!(
@@ -86,6 +119,7 @@ fn git_code(cwd: &Path, args: &[&str]) -> i32 {
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .output()
         .unwrap()
         .status
@@ -1524,6 +1558,7 @@ fn doctor_checks_stdout_writes_against_a_closed_pipe() {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let output = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args(["doctor", "--stack", &stack_str])
         .stdout(Stdio::from(writer))
         .output()
@@ -1894,6 +1929,7 @@ fn symlink_env_smudge_filters_ignored_orphans_judge_arg_safe_corrupt_config_rout
 
     let lfs_stack = base.join("lfs-stack");
     let lfs_out = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args([
             "init",
             "--stack",
@@ -1917,6 +1953,7 @@ fn symlink_env_smudge_filters_ignored_orphans_judge_arg_safe_corrupt_config_rout
     );
 
     let lfs_claim = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        .env("GIT_CONFIG_GLOBAL", git_config_global())
         .args([
             "claim",
             "lfs-agent",
