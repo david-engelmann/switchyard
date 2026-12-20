@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use switchyard::{
     claim, claim_profile_waiting, claim_routed_waiting, claim_waiting, init_stack, load_registry,
@@ -27,6 +28,11 @@ use switchyard::{
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
+    git_config_global();
+    make_temp_dir(tag)
+}
+
+fn make_temp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
         "switchyard-queue-fixtures-{tag}-{}-{n}",
@@ -35,6 +41,39 @@ fn temp_dir(tag: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// The harness-owned global git configuration, written once per
+/// test process. This suite otherwise runs its git work with no
+/// harness configuration standing over it, so a caller's own
+/// global configuration reaches every fixture repository
+/// untouched, and git's detached background auto-maintenance can
+/// rewrite files under .git while a test runs. The configuration
+/// disables maintenance and automatic garbage collection, so no
+/// detached housekeeping ever runs on a fixture repository, and
+/// standing it as the global configuration closes the caller's
+/// configuration out of the fixture repositories. Every git call
+/// in this suite runs through the library in this process, and
+/// the library builds the environment of its git children from
+/// the calling environment, so the writer delivers the
+/// configuration by standing the variable in the process
+/// environment as it writes the file. temp_dir invokes the
+/// writer before it hands out a root, and every staged stack in
+/// this suite stands under a temp_dir root, so the variable
+/// stands before any stack is built and before any library call
+/// can reach git. The writer takes its own directory from the
+/// raw constructor under temp_dir, so the invocation at the head
+/// of temp_dir never re-enters this lock. This file is its own
+/// integration test crate, so it carries its own copy of the
+/// writer tests/switchyard.rs and tests/queue.rs carry.
+fn git_config_global() -> &'static Path {
+    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let path = make_temp_dir("git-config").join("gitconfig");
+        std::fs::write(&path, "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n").unwrap();
+        std::env::set_var("GIT_CONFIG_GLOBAL", &path);
+        path
+    })
 }
 
 fn fixtures() -> Vec<serde_json::Value> {
