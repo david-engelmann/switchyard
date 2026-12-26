@@ -3747,6 +3747,21 @@ fn already_initialised_error(stack: &Path) -> Error {
     ))
 }
 
+/// The refusal of an init whose stack could not be brought
+/// into being, in the one wording every seat of the init
+/// family returns it in. The directory creation answers it
+/// and the lock claim open failure answers it, each carrying
+/// its io error text, and the failure report rewords every
+/// io failure of the attempt into it carrying the attempt
+/// detail, so the creation failure speaks in one voice
+/// whichever step failed.
+fn stack_create_error(stack: &Path, detail: &str) -> Error {
+    Error::plain(format!(
+        "the stack at {} cannot be created, {detail}",
+        stack.display()
+    ))
+}
+
 fn init_stack_with_options_and_git(
     stack: &Path,
     port_start: i128,
@@ -3825,12 +3840,7 @@ fn init_stack_with_options_and_git(
     // what it created, because the snapshot above predates the
     // claim and names the lock path among the created.
     let stack_preexisting = preexisting[5];
-    fs::create_dir_all(&stack).map_err(|exc| {
-        Error::plain(format!(
-            "the stack at {} cannot be created, {exc}",
-            stack.display()
-        ))
-    })?;
+    fs::create_dir_all(&stack).map_err(|exc| stack_create_error(&stack, &exc.to_string()))?;
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3851,10 +3861,7 @@ fn init_stack_with_options_and_git(
             if !stack_preexisting {
                 let _ = fs::remove_dir(&stack);
             }
-            return Err(Error::plain(format!(
-                "the stack at {} cannot be created, {exc}",
-                stack.display()
-            )));
+            return Err(stack_create_error(&stack, &exc.to_string()));
         }
     }
     // The shape refusals stand behind the claim, so a racing
@@ -4250,10 +4257,7 @@ fn init_stack_with_options_and_git(
                 )));
             }
             match exc {
-                Error::Io(detail) => Err(Error::plain(format!(
-                    "the stack at {} cannot be created, {detail}",
-                    stack.display()
-                ))),
+                Error::Io(detail) => Err(stack_create_error(&stack, &detail)),
                 other => Err(other),
             }
         }
