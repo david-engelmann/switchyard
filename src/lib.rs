@@ -2974,6 +2974,19 @@ fn trim_line_endings(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// The refusal of a repository verification whose probe git
+/// could not read, in the one wording both probes of
+/// fn verify_own_repo return it in. Each probe answers it
+/// where its exit code stands nonzero, carrying the failing
+/// probe own detail through fn git_detail.
+fn repo_unreadable_error(repo: &Path, result: &GitOutput) -> Error {
+    Error::plain(format!(
+        "the stack repository at {} cannot be read by git, {}",
+        repo.display(),
+        git_detail(result)
+    ))
+}
+
 /// Refuse to run git unless the stack repo is its own repository.
 ///
 /// Git finds a repository by walking upward, so a stack repo that
@@ -3000,11 +3013,7 @@ fn verify_own_repo(git: &dyn GitRunner, stack: &Path) -> Result<()> {
         &["-c", "core.quotePath=false", "rev-parse", "--show-toplevel"],
     )?;
     if result.code != 0 {
-        return Err(Error::plain(format!(
-            "the stack repository at {} cannot be read by git, {}",
-            repo.display(),
-            git_detail(&result)
-        )));
+        return Err(repo_unreadable_error(&repo, &result));
     }
     let top_path = Path::new(OsStr::from_bytes(trim_line_endings(&result.stdout_bytes)));
     if resolve_path(top_path) != resolve_path(&repo) {
@@ -3027,11 +3036,7 @@ fn verify_own_repo(git: &dyn GitRunner, stack: &Path) -> Result<()> {
         ],
     )?;
     if common.code != 0 {
-        return Err(Error::plain(format!(
-            "the stack repository at {} cannot be read by git, {}",
-            repo.display(),
-            git_detail(&common)
-        )));
+        return Err(repo_unreadable_error(&repo, &common));
     }
     let printed = PathBuf::from(OsStr::from_bytes(trim_line_endings(&common.stdout_bytes)));
     let common_dir = if printed.is_absolute() {
@@ -3732,6 +3737,36 @@ fn populate_seed_dir(stack: &Path, planned: &[PlannedSeed]) -> Result<Vec<SeedFi
     Ok(out)
 }
 
+/// The refusal of an init that finds a finished stack
+/// already standing at the path, in the one wording both
+/// roads to the refusal return it in. The pre-check answers
+/// it where the registry file stands before anything is
+/// created, and the claim race re-judgement answers it where
+/// the lock claim failed as already existing and the registry
+/// file now stands, and which road a caller took is decided
+/// by the timing of the race alone.
+fn already_initialised_error(stack: &Path) -> Error {
+    Error::plain(format!(
+        "stack at {} is already initialised",
+        stack.display()
+    ))
+}
+
+/// The refusal of an init whose stack could not be brought
+/// into being, in the one wording every seat of the init
+/// family returns it in. The directory creation answers it
+/// and the lock claim open failure answers it, each carrying
+/// its io error text, and the failure report rewords every
+/// io failure of the attempt into it carrying the attempt
+/// detail, so the creation failure speaks in one voice
+/// whichever step failed.
+fn stack_create_error(stack: &Path, detail: &str) -> Error {
+    Error::plain(format!(
+        "the stack at {} cannot be created, {detail}",
+        stack.display()
+    ))
+}
+
 fn init_stack_with_options_and_git(
     stack: &Path,
     port_start: i128,
@@ -3742,10 +3777,7 @@ fn init_stack_with_options_and_git(
 ) -> Result<Pool> {
     let stack = resolve_path(stack);
     if stack.join(REGISTRY_NAME).is_file() {
-        return Err(Error::plain(format!(
-            "stack at {} is already initialised",
-            stack.display()
-        )));
+        return Err(already_initialised_error(&stack));
     }
     for (value, label) in [
         (port_start, "port start"),
@@ -3813,12 +3845,7 @@ fn init_stack_with_options_and_git(
     // what it created, because the snapshot above predates the
     // claim and names the lock path among the created.
     let stack_preexisting = preexisting[5];
-    fs::create_dir_all(&stack).map_err(|exc| {
-        Error::plain(format!(
-            "the stack at {} cannot be created, {exc}",
-            stack.display()
-        ))
-    })?;
+    fs::create_dir_all(&stack).map_err(|exc| stack_create_error(&stack, &exc.to_string()))?;
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3827,10 +3854,7 @@ fn init_stack_with_options_and_git(
         Ok(_) => {}
         Err(exc) if exc.kind() == io::ErrorKind::AlreadyExists => {
             if stack.join(REGISTRY_NAME).is_file() {
-                return Err(Error::plain(format!(
-                    "stack at {} is already initialised",
-                    stack.display()
-                )));
+                return Err(already_initialised_error(&stack));
             }
             return Err(Error::plain(format!(
                 "init of the stack at {} refuses because another init of the \
@@ -3842,10 +3866,7 @@ fn init_stack_with_options_and_git(
             if !stack_preexisting {
                 let _ = fs::remove_dir(&stack);
             }
-            return Err(Error::plain(format!(
-                "the stack at {} cannot be created, {exc}",
-                stack.display()
-            )));
+            return Err(stack_create_error(&stack, &exc.to_string()));
         }
     }
     // The shape refusals stand behind the claim, so a racing
@@ -4241,10 +4262,7 @@ fn init_stack_with_options_and_git(
                 )));
             }
             match exc {
-                Error::Io(detail) => Err(Error::plain(format!(
-                    "the stack at {} cannot be created, {detail}",
-                    stack.display()
-                ))),
+                Error::Io(detail) => Err(stack_create_error(&stack, &detail)),
                 other => Err(other),
             }
         }
@@ -7997,6 +8015,42 @@ impl Fallback {
     }
 }
 
+/// Append one built log line to the log under the stack,
+/// opening the log with create and append, writing the line
+/// and its newline in two writes, and mapping an open failure
+/// and a write failure to the refusals the log's own name
+/// speaks. The routing log of obligation SY-15 and the queue
+/// log of obligation SY-23 share this one mechanism, and the
+/// two logs differ only in the fields their lines carry,
+/// which each line builds for itself before it calls here.
+fn append_log_line(
+    stack: &Path,
+    fields: serde_json::Map<String, serde_json::Value>,
+    log_name: &str,
+    prose_name: &str,
+) -> Result<()> {
+    let text = serde_json::Value::Object(fields);
+    let path = stack.join(log_name);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|exc| {
+            Error::plain(format!(
+                "the {prose_name} log at {} cannot be opened, {exc}",
+                path.display()
+            ))
+        })?;
+    file.write_all(text.to_string().as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .map_err(|exc| {
+            Error::plain(format!(
+                "the {prose_name} log at {} cannot be written, {exc}",
+                path.display()
+            ))
+        })
+}
+
 /// One line of the routing log of obligation SY-15, carrying the
 /// fields that obligation names and no others.
 struct RoutingLine {
@@ -8029,26 +8083,7 @@ impl RoutingLine {
     }
 
     fn append(&self, stack: &Path) -> Result<()> {
-        let text = serde_json::Value::Object(self.fields());
-        let path = stack.join(ROUTING_LOG_NAME);
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|exc| {
-                Error::plain(format!(
-                    "the routing log at {} cannot be opened, {exc}",
-                    path.display()
-                ))
-            })?;
-        file.write_all(text.to_string().as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .map_err(|exc| {
-                Error::plain(format!(
-                    "the routing log at {} cannot be written, {exc}",
-                    path.display()
-                ))
-            })
+        append_log_line(stack, self.fields(), ROUTING_LOG_NAME, "routing")
     }
 
     fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -8146,26 +8181,7 @@ impl QueueLine {
     }
 
     fn append(&self, stack: &Path) -> Result<()> {
-        let text = serde_json::Value::Object(self.fields());
-        let path = stack.join(QUEUE_LOG_NAME);
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|exc| {
-                Error::plain(format!(
-                    "the queue log at {} cannot be opened, {exc}",
-                    path.display()
-                ))
-            })?;
-        file.write_all(text.to_string().as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .map_err(|exc| {
-                Error::plain(format!(
-                    "the queue log at {} cannot be written, {exc}",
-                    path.display()
-                ))
-            })
+        append_log_line(stack, self.fields(), QUEUE_LOG_NAME, "queue")
     }
 
     fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
