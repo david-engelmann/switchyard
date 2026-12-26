@@ -7997,6 +7997,42 @@ impl Fallback {
     }
 }
 
+/// Append one built log line to the log under the stack,
+/// opening the log with create and append, writing the line
+/// and its newline in two writes, and mapping an open failure
+/// and a write failure to the refusals the log's own name
+/// speaks. The routing log of obligation SY-15 and the queue
+/// log of obligation SY-23 share this one mechanism, and the
+/// two logs differ only in the fields their lines carry,
+/// which each line builds for itself before it calls here.
+fn append_log_line(
+    stack: &Path,
+    fields: serde_json::Map<String, serde_json::Value>,
+    log_name: &str,
+    prose_name: &str,
+) -> Result<()> {
+    let text = serde_json::Value::Object(fields);
+    let path = stack.join(log_name);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|exc| {
+            Error::plain(format!(
+                "the {prose_name} log at {} cannot be opened, {exc}",
+                path.display()
+            ))
+        })?;
+    file.write_all(text.to_string().as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .map_err(|exc| {
+            Error::plain(format!(
+                "the {prose_name} log at {} cannot be written, {exc}",
+                path.display()
+            ))
+        })
+}
+
 /// One line of the routing log of obligation SY-15, carrying the
 /// fields that obligation names and no others.
 struct RoutingLine {
@@ -8029,26 +8065,7 @@ impl RoutingLine {
     }
 
     fn append(&self, stack: &Path) -> Result<()> {
-        let text = serde_json::Value::Object(self.fields());
-        let path = stack.join(ROUTING_LOG_NAME);
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|exc| {
-                Error::plain(format!(
-                    "the routing log at {} cannot be opened, {exc}",
-                    path.display()
-                ))
-            })?;
-        file.write_all(text.to_string().as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .map_err(|exc| {
-                Error::plain(format!(
-                    "the routing log at {} cannot be written, {exc}",
-                    path.display()
-                ))
-            })
+        append_log_line(stack, self.fields(), ROUTING_LOG_NAME, "routing")
     }
 
     fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -8146,26 +8163,7 @@ impl QueueLine {
     }
 
     fn append(&self, stack: &Path) -> Result<()> {
-        let text = serde_json::Value::Object(self.fields());
-        let path = stack.join(QUEUE_LOG_NAME);
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|exc| {
-                Error::plain(format!(
-                    "the queue log at {} cannot be opened, {exc}",
-                    path.display()
-                ))
-            })?;
-        file.write_all(text.to_string().as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .map_err(|exc| {
-                Error::plain(format!(
-                    "the queue log at {} cannot be written, {exc}",
-                    path.display()
-                ))
-            })
+        append_log_line(stack, self.fields(), QUEUE_LOG_NAME, "queue")
     }
 
     fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
