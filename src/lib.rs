@@ -3732,6 +3732,21 @@ fn populate_seed_dir(stack: &Path, planned: &[PlannedSeed]) -> Result<Vec<SeedFi
     Ok(out)
 }
 
+/// The refusal of an init that finds a finished stack
+/// already standing at the path, in the one wording both
+/// roads to the refusal return it in. The pre-check answers
+/// it where the registry file stands before anything is
+/// created, and the claim race re-judgement answers it where
+/// the lock claim failed as already existing and the registry
+/// file now stands, and which road a caller took is decided
+/// by the timing of the race alone.
+fn already_initialised_error(stack: &Path) -> Error {
+    Error::plain(format!(
+        "stack at {} is already initialised",
+        stack.display()
+    ))
+}
+
 fn init_stack_with_options_and_git(
     stack: &Path,
     port_start: i128,
@@ -3742,10 +3757,7 @@ fn init_stack_with_options_and_git(
 ) -> Result<Pool> {
     let stack = resolve_path(stack);
     if stack.join(REGISTRY_NAME).is_file() {
-        return Err(Error::plain(format!(
-            "stack at {} is already initialised",
-            stack.display()
-        )));
+        return Err(already_initialised_error(&stack));
     }
     for (value, label) in [
         (port_start, "port start"),
@@ -3827,10 +3839,7 @@ fn init_stack_with_options_and_git(
         Ok(_) => {}
         Err(exc) if exc.kind() == io::ErrorKind::AlreadyExists => {
             if stack.join(REGISTRY_NAME).is_file() {
-                return Err(Error::plain(format!(
-                    "stack at {} is already initialised",
-                    stack.display()
-                )));
+                return Err(already_initialised_error(&stack));
             }
             return Err(Error::plain(format!(
                 "init of the stack at {} refuses because another init of the \
