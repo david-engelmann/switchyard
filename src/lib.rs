@@ -2974,6 +2974,19 @@ fn trim_line_endings(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// The refusal of a repository verification whose probe git
+/// could not read, in the one wording both probes of
+/// fn verify_own_repo return it in. Each probe answers it
+/// where its exit code stands nonzero, carrying the failing
+/// probe own detail through fn git_detail.
+fn repo_unreadable_error(repo: &Path, result: &GitOutput) -> Error {
+    Error::plain(format!(
+        "the stack repository at {} cannot be read by git, {}",
+        repo.display(),
+        git_detail(result)
+    ))
+}
+
 /// Refuse to run git unless the stack repo is its own repository.
 ///
 /// Git finds a repository by walking upward, so a stack repo that
@@ -3000,11 +3013,7 @@ fn verify_own_repo(git: &dyn GitRunner, stack: &Path) -> Result<()> {
         &["-c", "core.quotePath=false", "rev-parse", "--show-toplevel"],
     )?;
     if result.code != 0 {
-        return Err(Error::plain(format!(
-            "the stack repository at {} cannot be read by git, {}",
-            repo.display(),
-            git_detail(&result)
-        )));
+        return Err(repo_unreadable_error(&repo, &result));
     }
     let top_path = Path::new(OsStr::from_bytes(trim_line_endings(&result.stdout_bytes)));
     if resolve_path(top_path) != resolve_path(&repo) {
@@ -3027,11 +3036,7 @@ fn verify_own_repo(git: &dyn GitRunner, stack: &Path) -> Result<()> {
         ],
     )?;
     if common.code != 0 {
-        return Err(Error::plain(format!(
-            "the stack repository at {} cannot be read by git, {}",
-            repo.display(),
-            git_detail(&common)
-        )));
+        return Err(repo_unreadable_error(&repo, &common));
     }
     let printed = PathBuf::from(OsStr::from_bytes(trim_line_endings(&common.stdout_bytes)));
     let common_dir = if printed.is_absolute() {
