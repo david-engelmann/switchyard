@@ -3548,6 +3548,12 @@ fn verify_base_branch_seed_casing(
         repo,
         &["ls-tree", "-r", "--name-only", "-z", &base_ref],
     )?;
+    if out.code < 0 {
+        return Err(Error::plain(format!(
+            "git ls-tree on {base_ref} ended without an exit code, {}",
+            git_detail(&out)
+        )));
+    }
     if out.code != 0 {
         return Err(Error::plain(format!(
             "git ls-tree on {base_ref} failed with exit {}, {}",
@@ -10387,6 +10393,47 @@ mod tests {
         let error = require_committed_head(&BrokenGit, Path::new("/staged/repo"))
             .expect_err("a broken runner must refuse");
         assert_eq!(error.message(), "the git runner is broken in this test");
+    }
+
+    /// SY-P157. The seed casing read of the base branch prints
+    /// its result code inside its failure sentence, the shape
+    /// SY-P35 repaired at the checked seat, so a git ended by a
+    /// signal there answered with an exit that never happened.
+    /// The pin fails on the standing form, which answers the
+    /// signal case with the exit sentence and the sentinel as
+    /// its number, and on any form that drops the captured
+    /// detail or rewords the real exit sentence.
+    #[test]
+    fn a_seed_casing_ls_tree_ended_by_a_signal_answers_without_an_exit_code() {
+        let planned = vec![PlannedSeed {
+            path: "dir/file.txt".to_string(),
+            bytes: Vec::new(),
+            sha256: String::new(),
+            executable: false,
+        }];
+        let repo = Path::new("/staged/repo");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error = verify_base_branch_seed_casing(&ended, repo, "main", &planned)
+            .expect_err("the seed casing read must refuse");
+        assert_eq!(
+            error.message(),
+            "git ls-tree on refs/heads/main ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error = verify_base_branch_seed_casing(&refused, repo, "main", &planned)
+            .expect_err("the seed casing read must refuse");
+        assert_eq!(
+            error.message(),
+            "git ls-tree on refs/heads/main failed with exit 128, the staged git refused"
+        );
     }
 
     struct ErroringListGit;
