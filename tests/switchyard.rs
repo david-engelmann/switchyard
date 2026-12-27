@@ -178,14 +178,30 @@ fn init_records_the_pool_and_creates_the_repository() {
 /// operating system carries no /dev/full device (macOS ENOENT
 /// or seatbelt EPERM), keeping the root test count and the
 /// output failure pin identical on Linux and macOS.
+/// SY-P33: the /dev/full staging is proven through the handle it
+/// opens before the drive, in the form mayfly's MF-P1 repair
+/// landed. A host whose /dev/full stands as a regular file takes
+/// the probe write below, and on such a host the pin stands down
+/// with the reason printed rather than failing at its exit
+/// assertion over staging it never proved. On a host whose
+/// /dev/full is the failing device the probe fails at the kernel
+/// and nothing stands written, and the pin drives at full
+/// strength exactly as before.
 #[test]
 fn a_list_printed_to_a_full_device_fails_loudly() {
+    use std::io::Write;
     let stack = stack_fixture();
     let stack_arg = stack.to_string_lossy().into_owned();
     let (code, _, err) = run_cli(&["claim", "alpha", "--stack", &stack_arg]);
     assert_eq!(code, 0, "{err}");
     let broken_stdout = match std::fs::OpenOptions::new().write(true).open("/dev/full") {
-        Ok(full) => Stdio::from(full),
+        Ok(mut full) => match full.write_all(b"probe") {
+            Ok(()) => {
+                eprintln!("/dev/full on this host takes a write, so it is not the failing device");
+                return;
+            }
+            Err(_) => Stdio::from(full),
+        },
         Err(exc)
             if exc.kind() == std::io::ErrorKind::NotFound
                 || exc.kind() == std::io::ErrorKind::PermissionDenied =>
