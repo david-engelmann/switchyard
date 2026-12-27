@@ -351,6 +351,41 @@ fn codepoint_scan_skips_a_file_with_an_uppercase_binary_suffix() {
     assert!(result.stdout.contains("en dash U+2013 count 0"));
 }
 
+#[test]
+fn codepoint_scan_counts_dash_files_below_the_root() {
+    // SY-P81: the walk's descent into a plain subdirectory stood
+    // pinned only in the skip direction, every dash bearing file
+    // a pin staged standing at its drive's scan root, so a walk
+    // that never recursed counted each staged tree exactly as the
+    // pins expect and passed every pin. This pin stages a dash
+    // file one level down and a second two levels down and asserts
+    // both hit lines naming the nested paths, so it fails on a
+    // walk that reads only its root and on one that descends only
+    // one level.
+    let dir = temp_dir("descent");
+    let sub = dir.join("sub");
+    let deep = sub.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(sub.join("note.md"), "a\u{2014}b").unwrap();
+    std::fs::write(deep.join("note.md"), "a\u{2014}b").unwrap();
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 1, "{}", result.stdout);
+    assert!(result.stdout.contains("em dash U+2014 count 2"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+    let sub_line = format!("{}: em dash 1, en dash 0", sub.join("note.md").display());
+    let deep_line = format!("{}: em dash 1, en dash 0", deep.join("note.md").display());
+    assert!(
+        result.stdout.lines().any(|line| line == sub_line),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result.stdout.lines().any(|line| line == deep_line),
+        "{}",
+        result.stdout
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn codepoint_scan_does_not_follow_a_directory_symlink() {
