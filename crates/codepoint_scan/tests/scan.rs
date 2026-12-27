@@ -163,6 +163,31 @@ fn codepoint_scan_scans_a_root_whose_name_is_not_unicode() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn codepoint_scan_counts_a_dash_in_a_file_whose_name_is_not_unicode() {
+    // SY-P61: the scanner's module doc states that every file in
+    // the tree is scanned, whatever its name, and the walk takes
+    // each entry by its file type alone. The standing non Unicode
+    // pin stages the scan root's own name, which travels the
+    // argument path, and every file name staged inside a tree was
+    // clean ASCII, so a walk that took entry names through a
+    // String conversion would skip such a file while the root pin
+    // still passed. This pin stages the byte built name inside a
+    // clean root, in the form the root pin beside it uses. The pin
+    // is gated to Linux because a raw 0xFF byte file name cannot
+    // be staged on macOS, where the filesystem refuses it.
+    use std::os::unix::ffi::OsStringExt;
+    let dir = temp_dir("nonunicode-file");
+    let name = std::ffi::OsString::from_vec(vec![b'n', 0xff, b't', b'e', b'.', b'm', b'd']);
+    std::fs::write(dir.join(name), "a\u{2014}b").unwrap();
+    std::fs::write(dir.join("clean.md"), "clean").unwrap();
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 1, "{}", result.stderr);
+    assert!(result.stdout.contains("em dash U+2014 count 1"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+}
+
 #[test]
 fn codepoint_scan_counts_an_en_dash() {
     let dir = temp_dir("en-dash");
