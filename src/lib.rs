@@ -10684,8 +10684,7 @@ mod tests {
             stdout: "",
             stderr: "the staged git was killed",
         };
-        let error = tracked_gitlinks(&ended, worktree)
-            .expect_err("the gitlink read must refuse");
+        let error = tracked_gitlinks(&ended, worktree).expect_err("the gitlink read must refuse");
         assert_eq!(
             error.message(),
             "git ls-files in /staged/repo ended without an exit code, the staged git was killed"
@@ -10695,8 +10694,7 @@ mod tests {
             stdout: "",
             stderr: "the staged git refused",
         };
-        let error = tracked_gitlinks(&refused, worktree)
-            .expect_err("the gitlink read must refuse");
+        let error = tracked_gitlinks(&refused, worktree).expect_err("the gitlink read must refuse");
         assert_eq!(
             error.message(),
             "git ls-files in /staged/repo failed with exit 128, the staged git refused"
@@ -10755,8 +10753,8 @@ mod tests {
             stdout: "",
             stderr: "the staged git was killed",
         };
-        let error = prunable_worktrees(&ended, repo)
-            .expect_err("the prunable worktree read must refuse");
+        let error =
+            prunable_worktrees(&ended, repo).expect_err("the prunable worktree read must refuse");
         assert_eq!(
             error.message(),
             "git worktree list --porcelain -z ended without an exit code, the staged git was killed"
@@ -10766,8 +10764,8 @@ mod tests {
             stdout: "",
             stderr: "the staged git refused",
         };
-        let error = prunable_worktrees(&refused, repo)
-            .expect_err("the prunable worktree read must refuse");
+        let error =
+            prunable_worktrees(&refused, repo).expect_err("the prunable worktree read must refuse");
         assert_eq!(
             error.message(),
             "git worktree list --porcelain -z failed with exit 128, the staged git refused"
