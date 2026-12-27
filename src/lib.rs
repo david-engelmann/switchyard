@@ -2952,6 +2952,13 @@ fn git_detail(result: &GitOutput) -> String {
 fn git_checked<A: AsRef<OsStr>>(git: &dyn GitRunner, repo: &Path, args: &[A]) -> Result<String> {
     let os_args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
     let result = git.result(repo, &os_args)?;
+    if result.code < 0 {
+        return Err(Error::plain(format!(
+            "git {} ended without an exit code, {}",
+            format_git_args(&os_args),
+            git_detail(&result)
+        )));
+    }
     if result.code != 0 {
         return Err(Error::plain(format!(
             "git {} failed with exit {}, {}",
@@ -10225,6 +10232,69 @@ mod tests {
                 "{tag}: the pipe holding descendant kept running"
             );
         }
+    }
+
+    /// A git seam answering every call with one staged output,
+    /// so a pin can stage a git outcome no real repository
+    /// offers, a git ended by a signal among them.
+    struct StagedGit {
+        code: i32,
+        stdout: &'static str,
+        stderr: &'static str,
+    }
+
+    impl GitRunner for StagedGit {
+        fn result(&self, _repo: &Path, _args: &[&OsStr]) -> Result<GitOutput> {
+            Ok(GitOutput {
+                code: self.code,
+                stdout_bytes: self.stdout.as_bytes().to_vec(),
+                stdout: self.stdout.to_string(),
+                stderr: self.stderr.to_string(),
+            })
+        }
+    }
+
+    /// SY-P35. A git ended by a signal carries the runner's
+    /// sentinel code below zero and never exited, so the checked
+    /// form names the ending rather than printing an exit that
+    /// never happened. The pin fails on the standing form, which
+    /// answers the signal case with the exit sentence and the
+    /// sentinel as its number, and on any form that drops the
+    /// captured detail or rewords the real exit sentence.
+    #[test]
+    fn a_git_ended_by_a_signal_answers_without_an_exit_code() {
+        let repo = Path::new("/staged/repo");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error =
+            git_checked(&ended, repo, &["status"]).expect_err("the checked git must refuse");
+        assert_eq!(
+            error.message(),
+            "git status ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error =
+            git_checked(&refused, repo, &["status"]).expect_err("the checked git must refuse");
+        assert_eq!(
+            error.message(),
+            "git status failed with exit 128, the staged git refused"
+        );
+        let clean = StagedGit {
+            code: 0,
+            stdout: "the staged output",
+            stderr: "",
+        };
+        assert_eq!(
+            git_checked(&clean, repo, &["status"]).unwrap(),
+            "the staged output"
+        );
     }
 
     struct ErroringListGit;
