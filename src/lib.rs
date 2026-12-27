@@ -5470,6 +5470,25 @@ fn claim_with_call_full(
     prober: &dyn PortProber,
     saver: &dyn Fn(&Path, &Registry) -> Result<()>,
 ) -> Result<(Record, Vec<FurnishingFailure>)> {
+    claim_call_core(stack, agent, 1, options, git, prober, saver)
+}
+
+/// The one feeding body of the non-waiting claim shapes, the
+/// plain claim at draw 1 and the profiled claim at the draw of
+/// its profile. It resolves the stack, validates the agent and
+/// the time to live, takes the claim prologue, sweeps the
+/// expired claims and waits, refuses a standing position, and
+/// hands the shared allocation attempt its bundle with the
+/// draw the caller settled.
+fn claim_call_core(
+    stack: &Path,
+    agent: &str,
+    draw: i64,
+    options: ClaimCallOptions,
+    git: &dyn GitRunner,
+    prober: &dyn PortProber,
+    saver: &dyn Fn(&Path, &Registry) -> Result<()>,
+) -> Result<(Record, Vec<FurnishingFailure>)> {
     let stack = resolve_path(stack);
     validate_agent_name(agent)?;
     validate_ttl(options.ttl)?;
@@ -5489,7 +5508,7 @@ fn claim_with_call_full(
     let record = allocate_locked(AllocParts {
         stack: &stack,
         agent,
-        draw: 1,
+        draw,
         ttl: options.ttl,
         config: config.as_ref(),
         probe_ports: options.probe_ports,
@@ -8949,40 +8968,7 @@ fn claim_profile_with_call_full(
     prober: &dyn PortProber,
     saver: &dyn Fn(&Path, &Registry) -> Result<()>,
 ) -> Result<(Record, Vec<FurnishingFailure>)> {
-    let stack = resolve_path(stack);
-    validate_agent_name(agent)?;
-    validate_ttl(options.ttl)?;
-    let (lock, mut data, config) = claim_prologue(&stack, git)?;
-    let instant = now_stamp();
-    let (expired, failures) = sweep_claims_and_waits_for_claim(
-        &mut data,
-        &stack,
-        &instant,
-        config.as_ref(),
-        &lock,
-        git,
-        prober,
-        saver,
-    )?;
-    refuse_standing_position(&data, agent)?;
-    let record = allocate_locked(AllocParts {
-        stack: &stack,
-        agent,
-        draw: profile.draw(),
-        ttl: options.ttl,
-        config: config.as_ref(),
-        probe_ports: options.probe_ports,
-        preselected_span: None,
-        prober,
-        data,
-        lock: &lock,
-        git,
-        saver,
-        routing: None,
-        expired,
-        instant,
-    })?;
-    Ok((record, failures))
+    claim_call_core(stack, agent, profile.draw(), options, git, prober, saver)
 }
 
 /// Allocate a claim whose profile a model settles from a job
