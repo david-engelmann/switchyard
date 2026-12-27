@@ -5344,6 +5344,12 @@ fn sweep_expired_claims_fs(
                             &wt_path,
                             &remaining_active_worktrees,
                         )?;
+                    } else if removed.code < 0 {
+                        return Err(Error::plain(format!(
+                            "git worktree remove --force {} ended without an exit code, {}",
+                            wt_path.display(),
+                            git_detail(&removed)
+                        )));
                     } else {
                         return Err(Error::plain(format!(
                             "git worktree remove --force {} failed with exit {}, {}",
@@ -10544,6 +10550,94 @@ mod tests {
             "git config --name-only --get-regexp failed with exit 128, the staged git refused"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A git seam staging one outcome for the worktree remove
+    /// call of the expired claim sweep and delegating every
+    /// other call to the real git, so a pin can drive the sweep
+    /// to that call and stage the one outcome no real
+    /// repository offers.
+    struct WorktreeRemoveGit {
+        code: i32,
+        stderr: &'static str,
+    }
+
+    impl GitRunner for WorktreeRemoveGit {
+        fn result(&self, repo: &Path, args: &[&OsStr]) -> Result<GitOutput> {
+            if args.len() >= 2
+                && args[0] == OsStr::new("worktree")
+                && args[1] == OsStr::new("remove")
+            {
+                return Ok(GitOutput {
+                    code: self.code,
+                    stdout_bytes: Vec::new(),
+                    stdout: String::new(),
+                    stderr: self.stderr.to_string(),
+                });
+            }
+            ProcessGit.result(repo, args)
+        }
+    }
+
+    fn sweep_error_over_staged_remove(dir: &Path, git: &dyn GitRunner) -> (String, PathBuf) {
+        let stack = dir.join("stack");
+        init_stack(&stack, 26000, 5, 4).unwrap();
+        claim(&stack, "alpha").unwrap();
+        let mut data = load_registry(&stack).unwrap();
+        let rec = data
+            .claims
+            .get_mut("alpha")
+            .expect("the staged claim is recorded");
+        rec.expires_at = Some(rec.claimed_at.clone());
+        let instant = rec.claimed_at.clone();
+        let wt_path = stack.join(&rec.worktree);
+        let error = sweep_expired_claims_fs(&mut data, &stack, &instant, None, git)
+            .expect_err("a sweep whose remove git failed must refuse");
+        (error.message().to_string(), wt_path)
+    }
+
+    /// SY-P157. The worktree remove of the expired claim sweep
+    /// prints its result code inside its failure sentence, the
+    /// shape SY-P35 repaired at the checked seat, so a git
+    /// ended by a signal there answered with an exit that never
+    /// happened where the worktree still stands. The pin fails
+    /// on the standing form, which answers the signal case with
+    /// the exit sentence and the sentinel as its number, and on
+    /// any form that drops the captured detail or rewords the
+    /// real exit sentence.
+    #[test]
+    fn a_sweep_remove_ended_by_a_signal_answers_without_an_exit_code() {
+        let base = std::env::temp_dir().join(format!(
+            "switchyard-unit-test-{}-sweep-remove",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ended = WorktreeRemoveGit {
+            code: -1,
+            stderr: "the staged git was killed",
+        };
+        let (message, wt_path) = sweep_error_over_staged_remove(&base.join("ended"), &ended);
+        assert_eq!(
+            message,
+            format!(
+                "git worktree remove --force {} ended without an exit code, the staged git was killed",
+                wt_path.display()
+            )
+        );
+        let refused = WorktreeRemoveGit {
+            code: 128,
+            stderr: "the staged git refused",
+        };
+        let (message, wt_path) = sweep_error_over_staged_remove(&base.join("refused"), &refused);
+        assert_eq!(
+            message,
+            format!(
+                "git worktree remove --force {} failed with exit 128, the staged git refused",
+                wt_path.display()
+            )
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     struct ErroringListGit;
