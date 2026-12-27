@@ -6278,6 +6278,13 @@ fn worktree_has_unsaved_changes(
         ]
     };
     let out = git_result(git, worktree, status_args)?;
+    if out.code < 0 {
+        return Err(Error::plain(format!(
+            "git status in {} ended without an exit code, {}",
+            worktree.display(),
+            git_detail(&out)
+        )));
+    }
     if out.code != 0 {
         return Err(Error::plain(format!(
             "git status in {} failed with exit {}, {}",
@@ -10681,6 +10688,42 @@ mod tests {
         assert_eq!(
             error.message(),
             "git ls-files in /staged/repo failed with exit 128, the staged git refused"
+        );
+    }
+
+    /// SY-P157. The doctor status read of a worktree prints
+    /// its result code inside its failure sentence, the shape
+    /// SY-P35 repaired at the checked seat, so a git ended by a
+    /// signal there answered with an exit that never happened.
+    /// The pin fails on the standing form, which answers the
+    /// signal case with the exit sentence and the sentinel as
+    /// its number, and on any form that drops the captured
+    /// detail or rewords the real exit sentence.
+    #[test]
+    fn a_doctor_status_read_ended_by_a_signal_answers_without_an_exit_code() {
+        let stack = Path::new("/staged/stack");
+        let worktree = Path::new("/staged/worktree");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error = worktree_has_unsaved_changes(&ended, stack, worktree, false, &[])
+            .expect_err("the doctor status read must refuse");
+        assert_eq!(
+            error.message(),
+            "git status in /staged/worktree ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error = worktree_has_unsaved_changes(&refused, stack, worktree, false, &[])
+            .expect_err("the doctor status read must refuse");
+        assert_eq!(
+            error.message(),
+            "git status in /staged/worktree failed with exit 128, the staged git refused"
         );
     }
 
