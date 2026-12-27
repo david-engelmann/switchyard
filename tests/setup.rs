@@ -606,7 +606,7 @@ fn roadmap_and_manifest_versions_and_test_census_stay_in_sync() {
         .lines()
         .filter(|line| line.trim() == "#[test]")
         .count();
-    assert_eq!(scan_tests, 16);
+    assert_eq!(scan_tests, 24);
 
     let mut root_tests = 0usize;
     for file in [

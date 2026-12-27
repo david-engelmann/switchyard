@@ -163,6 +163,31 @@ fn codepoint_scan_scans_a_root_whose_name_is_not_unicode() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn codepoint_scan_counts_a_dash_in_a_file_whose_name_is_not_unicode() {
+    // SY-P61: the scanner's module doc states that every file in
+    // the tree is scanned, whatever its name, and the walk takes
+    // each entry by its file type alone. The standing non Unicode
+    // pin stages the scan root's own name, which travels the
+    // argument path, and every file name staged inside a tree was
+    // clean ASCII, so a walk that took entry names through a
+    // String conversion would skip such a file while the root pin
+    // still passed. This pin stages the byte built name inside a
+    // clean root, in the form the root pin beside it uses. The pin
+    // is gated to Linux because a raw 0xFF byte file name cannot
+    // be staged on macOS, where the filesystem refuses it.
+    use std::os::unix::ffi::OsStringExt;
+    let dir = temp_dir("nonunicode-file");
+    let name = std::ffi::OsString::from_vec(vec![b'n', 0xff, b't', b'e', b'.', b'm', b'd']);
+    std::fs::write(dir.join(name), "a\u{2014}b").unwrap();
+    std::fs::write(dir.join("clean.md"), "clean").unwrap();
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 1, "{}", result.stderr);
+    assert!(result.stdout.contains("em dash U+2014 count 1"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+}
+
 #[test]
 fn codepoint_scan_counts_an_en_dash() {
     let dir = temp_dir("en-dash");
@@ -193,6 +218,73 @@ fn codepoint_scan_skips_excluded_dirs_below_the_root() {
     std::fs::write(dir.join("clean.md"), "clean").unwrap();
     let result = scan_tree(&dir);
     assert_eq!(result.status, 0);
+    assert!(result.stdout.contains("em dash U+2014 count 0"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+}
+
+#[test]
+fn codepoint_scan_reports_per_file_counts_over_two_dash_files() {
+    // SY-P60: every standing pin stages at most one file carrying
+    // a dash and asserts the totals with a name containment, so a
+    // scanner printing its running totals in its hit lines, or the
+    // two counts exchanged there, or one that stopped after the
+    // first dash file, passed every pin. This pin stages two files
+    // with distinct counts of both dashes and asserts both hit
+    // lines whole with their per file counts beside the totals, so
+    // each of those wrong forms fails it.
+    let dir = temp_dir("two-dash-files");
+    std::fs::write(
+        dir.join("first.md"),
+        "one \u{2014} two \u{2014} three \u{2013} four",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("second.md"),
+        "one \u{2013} two \u{2013} three \u{2013} four \u{2014} five",
+    )
+    .unwrap();
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 1, "{}", result.stdout);
+    let first_line = format!("{}: em dash 2, en dash 1", dir.join("first.md").display());
+    let second_line = format!("{}: em dash 1, en dash 3", dir.join("second.md").display());
+    assert!(
+        result.stdout.lines().any(|line| line == first_line),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result.stdout.lines().any(|line| line == second_line),
+        "{}",
+        result.stdout
+    );
+    assert!(result.stdout.contains("em dash U+2014 count 3"));
+    assert!(result.stdout.contains("en dash U+2013 count 4"));
+}
+
+#[test]
+fn codepoint_scan_skips_the_remaining_excluded_dirs_below_the_root() {
+    // SY-P34: the excluded dirs pin above stages build alone, and
+    // the repo tree pin discriminates target and .git only through
+    // a decode failure, so the five names staged here stood in no
+    // tree any pin scanned. A wrong form of the exclusion list
+    // that dropped or misspelled any of the five counts the dash
+    // staged under it and fails this pin at its exit assertion,
+    // and the clean file at the root holds the drive honest.
+    let dir = temp_dir("excluded-dirs-remaining");
+    std::fs::write(dir.join("clean.md"), "clean").unwrap();
+    for name in [
+        "__pycache__",
+        ".pytest_cache",
+        ".venv",
+        "node_modules",
+        "dist",
+    ] {
+        let excluded = dir.join(name);
+        std::fs::create_dir_all(&excluded).unwrap();
+        std::fs::write(excluded.join("note.md"), "a\u{2014}b").unwrap();
+    }
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 0, "{}", result.stdout);
     assert!(result.stdout.contains("em dash U+2014 count 0"));
     assert!(result.stdout.contains("en dash U+2013 count 0"));
 }
@@ -260,15 +352,176 @@ fn codepoint_scan_skips_a_file_with_an_uppercase_binary_suffix() {
 }
 
 #[test]
+fn codepoint_scan_skips_an_excluded_dir_below_the_first_level() {
+    // SY-P102: the excluded directory name test stands applied at
+    // every level of the walk, and the standing pin stages its
+    // build directory directly below the root alone, a shape that
+    // cannot discriminate a form that tested names among the
+    // root's own entries and never below them. This pin stages the
+    // dash file two levels down, inside a build directory below an
+    // ordinary directory, so that wrong form counts the dash and
+    // answers exit 1 here.
+    let dir = temp_dir("excluded-dirs-deep");
+    let nested = dir.join("ordinary").join("build");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("note.md"), "a\u{2014}b").unwrap();
+    std::fs::write(dir.join("clean.md"), "clean").unwrap();
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 0, "{}", result.stdout);
+    assert!(result.stdout.contains("em dash U+2014 count 0"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+}
+
+#[test]
+fn codepoint_scan_fails_loudly_on_a_file_it_cannot_read() {
+    // SY-P101: the scanner's read failure seat stood exercised by
+    // no pin, every file every scanner pin stages being a readable
+    // regular file, so the seat's refusal could fall silent or
+    // vanish into a skip with every gate standing green. A symlink
+    // whose target does not stand reaches the seat deterministically
+    // on any platform and under any user, where a permission
+    // staging's answer turns on that user. The pin fails for a real
+    // reason on each plausible wrong form, a walk that skipped a
+    // file it could not read answering exit 0 over the clean file,
+    // a walk that treated every symlink as a directory answering
+    // exit 0 without reading the link, and a panic answering 101.
+    let dir = temp_dir("unreadable-file");
+    std::fs::write(dir.join("clean.md"), "clean").unwrap();
+    let link = dir.join("broken.md");
+    std::os::unix::fs::symlink(dir.join("no-such-target"), &link).unwrap();
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 2, "{}", result.stdout);
+    assert!(result.stdout.is_empty(), "{}", result.stdout);
+    let link_path = link.display().to_string();
+    assert!(
+        result
+            .stderr
+            .lines()
+            .any(|line| line.contains("scan error") && line.contains(&link_path)),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn codepoint_scan_counts_dash_files_below_the_root() {
+    // SY-P81: the walk's descent into a plain subdirectory stood
+    // pinned only in the skip direction, every dash bearing file
+    // a pin staged standing at its drive's scan root, so a walk
+    // that never recursed counted each staged tree exactly as the
+    // pins expect and passed every pin. This pin stages a dash
+    // file one level down and a second two levels down and asserts
+    // both hit lines naming the nested paths, so it fails on a
+    // walk that reads only its root and on one that descends only
+    // one level.
+    let dir = temp_dir("descent");
+    let sub = dir.join("sub");
+    let deep = sub.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(sub.join("note.md"), "a\u{2014}b").unwrap();
+    std::fs::write(deep.join("note.md"), "a\u{2014}b").unwrap();
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 1, "{}", result.stdout);
+    assert!(result.stdout.contains("em dash U+2014 count 2"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+    let sub_line = format!("{}: em dash 1, en dash 0", sub.join("note.md").display());
+    let deep_line = format!("{}: em dash 1, en dash 0", deep.join("note.md").display());
+    assert!(
+        result.stdout.lines().any(|line| line == sub_line),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result.stdout.lines().any(|line| line == deep_line),
+        "{}",
+        result.stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn codepoint_scan_does_not_follow_a_directory_symlink() {
+    // SY-P80: the module doc states the walk follows no directory
+    // symlink, and no pin staged a linked directory, so a walk
+    // rewritten to judge directories by the followed path's type
+    // would read and count a dash file standing outside the staged
+    // tree and pass every pin. This pin links an outside directory
+    // holding a dash file into the scan root beside a clean file
+    // and holds both counts at zero, and the counted control drive
+    // of the outside directory itself proves the dash stands there
+    // to be counted by any walk that reaches it.
+    let base = temp_dir("directory-symlink");
+    let root = base.join("tree");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root.join("clean.md"), "clean").unwrap();
+    std::fs::write(outside.join("note.md"), "a\u{2014}b").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+    let result = scan_tree(&root);
+    assert_eq!(result.status, 0, "{}", result.stdout);
+    assert!(result.stdout.contains("em dash U+2014 count 0"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+    let control_result = scan_tree(&outside);
+    assert_eq!(control_result.status, 1, "{}", control_result.stdout);
+    assert!(control_result.stdout.contains("em dash U+2014 count 1"));
+}
+
+#[test]
+fn codepoint_scan_skips_a_dash_under_every_binary_suffix() {
+    // SY-P79: the binary suffix list stands guarded at one of its
+    // thirteen names, the uppercase form of png in the pin above,
+    // and the other twelve stood in no staged tree, so a wrong
+    // form of the list that dropped or misspelled any of them
+    // scanned the file staged under it and passed every pin. This
+    // pin stages a dash under each of the thirteen in lowercase
+    // form, the list's own form, and the counted control under a
+    // suffix the list does not name proves the same dash counts
+    // where no suffix shields it, so the pin fails for a real
+    // reason on each name it stages.
+    let dir = temp_dir("binary-suffixes");
+    for suffix in [
+        "png", "jpg", "jpeg", "gif", "ico", "webp", "pdf", "zip", "gz", "tar", "whl", "so", "dylib",
+    ] {
+        std::fs::write(dir.join(format!("dash.{suffix}")), "a\u{2014}b").unwrap();
+    }
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 0, "{}", result.stdout);
+    assert!(result.stdout.contains("em dash U+2014 count 0"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+    let control = temp_dir("binary-suffix-control");
+    std::fs::write(control.join("dash.txt"), "a\u{2014}b").unwrap();
+    let control_result = scan_tree(&control);
+    assert_eq!(control_result.status, 1, "{}", control_result.stdout);
+    assert!(control_result.stdout.contains("em dash U+2014 count 1"));
+}
+
+#[test]
 fn codepoint_scan_reports_a_failed_output_write_at_exit_2() {
+    use std::io::Write;
     use std::process::Stdio;
     // Recorded correction under SY-26 for macOS gate parity: remove
     // the Linux-only cfg gate so Linux and macOS run the exact same
     // test count, driving /dev/full where present (Linux ENOSPC) and
     // falling back to a closed pipe where /dev/full is absent (macOS
     // ENOENT or seatbelt EPERM).
+    // SY-P33: the /dev/full staging is proven through the handle it
+    // opens before the drive, in the form mayfly's MF-P1 repair
+    // landed. A host whose /dev/full stands as a regular file takes
+    // the probe write below, and on such a host the pin stands down
+    // with the reason printed rather than failing at its exit
+    // assertion over staging it never proved. On a host whose
+    // /dev/full is the failing device the probe fails at the kernel
+    // and nothing stands written, and the pin drives at full
+    // strength exactly as before.
     let broken_stdout = match std::fs::OpenOptions::new().write(true).open("/dev/full") {
-        Ok(full) => Stdio::from(full),
+        Ok(mut full) => match full.write_all(b"probe") {
+            Ok(()) => {
+                eprintln!("/dev/full on this host takes a write, so it is not the failing device");
+                return;
+            }
+            Err(_) => Stdio::from(full),
+        },
         Err(exc)
             if exc.kind() == std::io::ErrorKind::NotFound
                 || exc.kind() == std::io::ErrorKind::PermissionDenied =>
