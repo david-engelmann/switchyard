@@ -6209,6 +6209,13 @@ fn collect_nested_git_dirs(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> R
 
 fn tracked_gitlinks(git: &dyn GitRunner, worktree: &Path) -> Result<BTreeSet<PathBuf>> {
     let out = git_result(git, worktree, &["ls-files", "--stage", "-z"])?;
+    if out.code < 0 {
+        return Err(Error::plain(format!(
+            "git ls-files in {} ended without an exit code, {}",
+            worktree.display(),
+            git_detail(&out)
+        )));
+    }
     if out.code != 0 {
         return Err(Error::plain(format!(
             "git ls-files in {} failed with exit {}, {}",
@@ -10640,6 +10647,41 @@ mod tests {
             )
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// SY-P157. The gitlink read of a worktree prints its
+    /// result code inside its failure sentence, the shape
+    /// SY-P35 repaired at the checked seat, so a git ended by a
+    /// signal there answered with an exit that never happened.
+    /// The pin fails on the standing form, which answers the
+    /// signal case with the exit sentence and the sentinel as
+    /// its number, and on any form that drops the captured
+    /// detail or rewords the real exit sentence.
+    #[test]
+    fn a_gitlink_read_ended_by_a_signal_answers_without_an_exit_code() {
+        let worktree = Path::new("/staged/repo");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error = tracked_gitlinks(&ended, worktree)
+            .expect_err("the gitlink read must refuse");
+        assert_eq!(
+            error.message(),
+            "git ls-files in /staged/repo ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error = tracked_gitlinks(&refused, worktree)
+            .expect_err("the gitlink read must refuse");
+        assert_eq!(
+            error.message(),
+            "git ls-files in /staged/repo failed with exit 128, the staged git refused"
+        );
     }
 
     struct ErroringListGit;
