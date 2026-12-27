@@ -261,14 +261,30 @@ fn codepoint_scan_skips_a_file_with_an_uppercase_binary_suffix() {
 
 #[test]
 fn codepoint_scan_reports_a_failed_output_write_at_exit_2() {
+    use std::io::Write;
     use std::process::Stdio;
     // Recorded correction under SY-26 for macOS gate parity: remove
     // the Linux-only cfg gate so Linux and macOS run the exact same
     // test count, driving /dev/full where present (Linux ENOSPC) and
     // falling back to a closed pipe where /dev/full is absent (macOS
     // ENOENT or seatbelt EPERM).
+    // SY-P33: the /dev/full staging is proven through the handle it
+    // opens before the drive, in the form mayfly's MF-P1 repair
+    // landed. A host whose /dev/full stands as a regular file takes
+    // the probe write below, and on such a host the pin stands down
+    // with the reason printed rather than failing at its exit
+    // assertion over staging it never proved. On a host whose
+    // /dev/full is the failing device the probe fails at the kernel
+    // and nothing stands written, and the pin drives at full
+    // strength exactly as before.
     let broken_stdout = match std::fs::OpenOptions::new().write(true).open("/dev/full") {
-        Ok(full) => Stdio::from(full),
+        Ok(mut full) => match full.write_all(b"probe") {
+            Ok(()) => {
+                eprintln!("/dev/full on this host takes a write, so it is not the failing device");
+                return;
+            }
+            Err(_) => Stdio::from(full),
+        },
         Err(exc)
             if exc.kind() == std::io::ErrorKind::NotFound
                 || exc.kind() == std::io::ErrorKind::PermissionDenied =>
