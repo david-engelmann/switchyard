@@ -352,6 +352,35 @@ fn codepoint_scan_skips_a_file_with_an_uppercase_binary_suffix() {
 }
 
 #[test]
+fn codepoint_scan_skips_a_dash_under_every_binary_suffix() {
+    // SY-P79: the binary suffix list stands guarded at one of its
+    // thirteen names, the uppercase form of png in the pin above,
+    // and the other twelve stood in no staged tree, so a wrong
+    // form of the list that dropped or misspelled any of them
+    // scanned the file staged under it and passed every pin. This
+    // pin stages a dash under each of the thirteen in lowercase
+    // form, the list's own form, and the counted control under a
+    // suffix the list does not name proves the same dash counts
+    // where no suffix shields it, so the pin fails for a real
+    // reason on each name it stages.
+    let dir = temp_dir("binary-suffixes");
+    for suffix in [
+        "png", "jpg", "jpeg", "gif", "ico", "webp", "pdf", "zip", "gz", "tar", "whl", "so", "dylib",
+    ] {
+        std::fs::write(dir.join(format!("dash.{suffix}")), "a\u{2014}b").unwrap();
+    }
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 0, "{}", result.stdout);
+    assert!(result.stdout.contains("em dash U+2014 count 0"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+    let control = temp_dir("binary-suffix-control");
+    std::fs::write(control.join("dash.txt"), "a\u{2014}b").unwrap();
+    let control_result = scan_tree(&control);
+    assert_eq!(control_result.status, 1, "{}", control_result.stdout);
+    assert!(control_result.stdout.contains("em dash U+2014 count 1"));
+}
+
+#[test]
 fn codepoint_scan_reports_a_failed_output_write_at_exit_2() {
     use std::io::Write;
     use std::process::Stdio;
