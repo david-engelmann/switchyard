@@ -3548,6 +3548,12 @@ fn verify_base_branch_seed_casing(
         repo,
         &["ls-tree", "-r", "--name-only", "-z", &base_ref],
     )?;
+    if out.code < 0 {
+        return Err(Error::plain(format!(
+            "git ls-tree on {base_ref} ended without an exit code, {}",
+            git_detail(&out)
+        )));
+    }
     if out.code != 0 {
         return Err(Error::plain(format!(
             "git ls-tree on {base_ref} failed with exit {}, {}",
@@ -4016,6 +4022,12 @@ fn init_stack_with_options_and_git(
                         r"^filter\..*\.(smudge|process|required)$",
                     ],
                 )?;
+                if filter_out.code < 0 {
+                    return Err(Error::plain(format!(
+                        "git config --name-only --get-regexp ended without an exit code, {}",
+                        git_detail(&filter_out)
+                    )));
+                }
                 if filter_out.code != 0
                     && !(filter_out.code == 1 && filter_out.stdout.trim().is_empty())
                 {
@@ -5332,6 +5344,12 @@ fn sweep_expired_claims_fs(
                             &wt_path,
                             &remaining_active_worktrees,
                         )?;
+                    } else if removed.code < 0 {
+                        return Err(Error::plain(format!(
+                            "git worktree remove --force {} ended without an exit code, {}",
+                            wt_path.display(),
+                            git_detail(&removed)
+                        )));
                     } else {
                         return Err(Error::plain(format!(
                             "git worktree remove --force {} failed with exit {}, {}",
@@ -6191,6 +6209,13 @@ fn collect_nested_git_dirs(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> R
 
 fn tracked_gitlinks(git: &dyn GitRunner, worktree: &Path) -> Result<BTreeSet<PathBuf>> {
     let out = git_result(git, worktree, &["ls-files", "--stage", "-z"])?;
+    if out.code < 0 {
+        return Err(Error::plain(format!(
+            "git ls-files in {} ended without an exit code, {}",
+            worktree.display(),
+            git_detail(&out)
+        )));
+    }
     if out.code != 0 {
         return Err(Error::plain(format!(
             "git ls-files in {} failed with exit {}, {}",
@@ -6253,6 +6278,13 @@ fn worktree_has_unsaved_changes(
         ]
     };
     let out = git_result(git, worktree, status_args)?;
+    if out.code < 0 {
+        return Err(Error::plain(format!(
+            "git status in {} ended without an exit code, {}",
+            worktree.display(),
+            git_detail(&out)
+        )));
+    }
     if out.code != 0 {
         return Err(Error::plain(format!(
             "git status in {} failed with exit {}, {}",
@@ -6720,6 +6752,12 @@ fn release_report_with_options_and_git(
 
 fn prunable_worktrees(git: &dyn GitRunner, repo: &Path) -> Result<Vec<PathBuf>> {
     let out = git_result(git, repo, &["worktree", "list", "--porcelain", "-z"])?;
+    if out.code < 0 {
+        return Err(Error::plain(format!(
+            "git worktree list --porcelain -z ended without an exit code, {}",
+            git_detail(&out)
+        )));
+    }
     if out.code != 0 {
         return Err(Error::plain(format!(
             "git worktree list --porcelain -z failed with exit {}, {}",
@@ -6756,6 +6794,12 @@ fn prunable_worktrees(git: &dyn GitRunner, repo: &Path) -> Result<Vec<PathBuf>> 
 
 fn checked_out_switchyard_branches(git: &dyn GitRunner, repo: &Path) -> Result<BTreeSet<String>> {
     let out = git_result(git, repo, &["worktree", "list", "--porcelain", "-z"])?;
+    if out.code < 0 {
+        return Err(Error::plain(format!(
+            "git worktree list --porcelain -z ended without an exit code, {}",
+            git_detail(&out)
+        )));
+    }
     if out.code != 0 {
         return Err(Error::plain(format!(
             "git worktree list --porcelain -z failed with exit {}, {}",
@@ -10387,6 +10431,380 @@ mod tests {
         let error = require_committed_head(&BrokenGit, Path::new("/staged/repo"))
             .expect_err("a broken runner must refuse");
         assert_eq!(error.message(), "the git runner is broken in this test");
+    }
+
+    /// SY-P157. The seed casing read of the base branch prints
+    /// its result code inside its failure sentence, the shape
+    /// SY-P35 repaired at the checked seat, so a git ended by a
+    /// signal there answered with an exit that never happened.
+    /// The pin fails on the standing form, which answers the
+    /// signal case with the exit sentence and the sentinel as
+    /// its number, and on any form that drops the captured
+    /// detail or rewords the real exit sentence.
+    #[test]
+    fn a_seed_casing_ls_tree_ended_by_a_signal_answers_without_an_exit_code() {
+        let planned = vec![PlannedSeed {
+            path: "dir/file.txt".to_string(),
+            bytes: Vec::new(),
+            sha256: String::new(),
+            executable: false,
+        }];
+        let repo = Path::new("/staged/repo");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error = verify_base_branch_seed_casing(&ended, repo, "main", &planned)
+            .expect_err("the seed casing read must refuse");
+        assert_eq!(
+            error.message(),
+            "git ls-tree on refs/heads/main ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error = verify_base_branch_seed_casing(&refused, repo, "main", &planned)
+            .expect_err("the seed casing read must refuse");
+        assert_eq!(
+            error.message(),
+            "git ls-tree on refs/heads/main failed with exit 128, the staged git refused"
+        );
+    }
+
+    /// A git seam staging one outcome for the smudge filter
+    /// probe of an init from a source repository and delegating
+    /// every other call to the real git, so a pin can drive the
+    /// init to that probe and stage the one outcome no real
+    /// repository offers.
+    struct FilterProbeGit {
+        code: i32,
+        stderr: &'static str,
+    }
+
+    impl GitRunner for FilterProbeGit {
+        fn result(&self, repo: &Path, args: &[&OsStr]) -> Result<GitOutput> {
+            if args.len() >= 3
+                && args[0] == OsStr::new("config")
+                && args[1] == OsStr::new("--name-only")
+                && args[2] == OsStr::new("--get-regexp")
+            {
+                return Ok(GitOutput {
+                    code: self.code,
+                    stdout_bytes: Vec::new(),
+                    stdout: String::new(),
+                    stderr: self.stderr.to_string(),
+                });
+            }
+            ProcessGit.result(repo, args)
+        }
+    }
+
+    fn staged_source_repo(dir: &Path) -> PathBuf {
+        let src = dir.join("source");
+        fs::create_dir_all(&src).unwrap();
+        git_checked(&ProcessGit, &src, &["init", "-q", "-b", "trunk"]).unwrap();
+        git_checked(
+            &ProcessGit,
+            &src,
+            &["config", "user.email", "synthetic@example.invalid"],
+        )
+        .unwrap();
+        git_checked(&ProcessGit, &src, &["config", "user.name", "synthetic"]).unwrap();
+        fs::write(src.join("README.md"), "Synthetic trunk readme.\n").unwrap();
+        git_checked(&ProcessGit, &src, &["add", "README.md"]).unwrap();
+        git_checked(&ProcessGit, &src, &["commit", "-q", "-m", "Initial commit"]).unwrap();
+        src
+    }
+
+    /// SY-P157. The smudge filter probe of an init from a
+    /// source repository prints its result code inside its
+    /// failure sentence, the shape SY-P35 repaired at the
+    /// checked seat, so a git ended by a signal there answered
+    /// with an exit that never happened. The pin fails on the
+    /// standing form, which answers the signal case with the
+    /// exit sentence and the sentinel as its number, and on any
+    /// form that drops the captured detail or rewords the real
+    /// exit sentence.
+    #[test]
+    fn an_init_filter_probe_ended_by_a_signal_answers_without_an_exit_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "switchyard-unit-test-{}-filter-probe-signal",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = staged_source_repo(&dir);
+        let options = InitOptions {
+            from_repo: Some(src),
+            ..InitOptions::default()
+        };
+        let ended = FilterProbeGit {
+            code: -1,
+            stderr: "the staged git was killed",
+        };
+        let error = init_stack_with_options_and_git(
+            &dir.join("stack-ended"),
+            26000,
+            5,
+            4,
+            &options,
+            &ended,
+        )
+        .expect_err("an init whose filter probe git was killed must refuse");
+        assert_eq!(
+            error.message(),
+            "git config --name-only --get-regexp ended without an exit code, the staged git was killed"
+        );
+        let refused = FilterProbeGit {
+            code: 128,
+            stderr: "the staged git refused",
+        };
+        let error = init_stack_with_options_and_git(
+            &dir.join("stack-refused"),
+            26000,
+            5,
+            4,
+            &options,
+            &refused,
+        )
+        .expect_err("an init whose filter probe git refused must refuse");
+        assert_eq!(
+            error.message(),
+            "git config --name-only --get-regexp failed with exit 128, the staged git refused"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A git seam staging one outcome for the worktree remove
+    /// call of the expired claim sweep and delegating every
+    /// other call to the real git, so a pin can drive the sweep
+    /// to that call and stage the one outcome no real
+    /// repository offers.
+    struct WorktreeRemoveGit {
+        code: i32,
+        stderr: &'static str,
+    }
+
+    impl GitRunner for WorktreeRemoveGit {
+        fn result(&self, repo: &Path, args: &[&OsStr]) -> Result<GitOutput> {
+            if args.len() >= 2
+                && args[0] == OsStr::new("worktree")
+                && args[1] == OsStr::new("remove")
+            {
+                return Ok(GitOutput {
+                    code: self.code,
+                    stdout_bytes: Vec::new(),
+                    stdout: String::new(),
+                    stderr: self.stderr.to_string(),
+                });
+            }
+            ProcessGit.result(repo, args)
+        }
+    }
+
+    fn sweep_error_over_staged_remove(dir: &Path, git: &dyn GitRunner) -> (String, PathBuf) {
+        let stack = dir.join("stack");
+        init_stack(&stack, 26000, 5, 4).unwrap();
+        claim(&stack, "alpha").unwrap();
+        let mut data = load_registry(&stack).unwrap();
+        let rec = data
+            .claims
+            .get_mut("alpha")
+            .expect("the staged claim is recorded");
+        rec.expires_at = Some(rec.claimed_at.clone());
+        let instant = rec.claimed_at.clone();
+        let wt_path = stack.join(&rec.worktree);
+        let error = match sweep_expired_claims_fs(&mut data, &stack, &instant, None, git) {
+            Ok(_) => panic!("a sweep whose remove git failed must refuse"),
+            Err(error) => error,
+        };
+        (error.message().to_string(), wt_path)
+    }
+
+    /// SY-P157. The worktree remove of the expired claim sweep
+    /// prints its result code inside its failure sentence, the
+    /// shape SY-P35 repaired at the checked seat, so a git
+    /// ended by a signal there answered with an exit that never
+    /// happened where the worktree still stands. The pin fails
+    /// on the standing form, which answers the signal case with
+    /// the exit sentence and the sentinel as its number, and on
+    /// any form that drops the captured detail or rewords the
+    /// real exit sentence.
+    #[test]
+    fn a_sweep_remove_ended_by_a_signal_answers_without_an_exit_code() {
+        let base = std::env::temp_dir().join(format!(
+            "switchyard-unit-test-{}-sweep-remove",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ended = WorktreeRemoveGit {
+            code: -1,
+            stderr: "the staged git was killed",
+        };
+        let (message, wt_path) = sweep_error_over_staged_remove(&base.join("ended"), &ended);
+        assert_eq!(
+            message,
+            format!(
+                "git worktree remove --force {} ended without an exit code, the staged git was killed",
+                wt_path.display()
+            )
+        );
+        let refused = WorktreeRemoveGit {
+            code: 128,
+            stderr: "the staged git refused",
+        };
+        let (message, wt_path) = sweep_error_over_staged_remove(&base.join("refused"), &refused);
+        assert_eq!(
+            message,
+            format!(
+                "git worktree remove --force {} failed with exit 128, the staged git refused",
+                wt_path.display()
+            )
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// SY-P157. The gitlink read of a worktree prints its
+    /// result code inside its failure sentence, the shape
+    /// SY-P35 repaired at the checked seat, so a git ended by a
+    /// signal there answered with an exit that never happened.
+    /// The pin fails on the standing form, which answers the
+    /// signal case with the exit sentence and the sentinel as
+    /// its number, and on any form that drops the captured
+    /// detail or rewords the real exit sentence.
+    #[test]
+    fn a_gitlink_read_ended_by_a_signal_answers_without_an_exit_code() {
+        let worktree = Path::new("/staged/repo");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error = tracked_gitlinks(&ended, worktree).expect_err("the gitlink read must refuse");
+        assert_eq!(
+            error.message(),
+            "git ls-files in /staged/repo ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error = tracked_gitlinks(&refused, worktree).expect_err("the gitlink read must refuse");
+        assert_eq!(
+            error.message(),
+            "git ls-files in /staged/repo failed with exit 128, the staged git refused"
+        );
+    }
+
+    /// SY-P157. The doctor status read of a worktree prints
+    /// its result code inside its failure sentence, the shape
+    /// SY-P35 repaired at the checked seat, so a git ended by a
+    /// signal there answered with an exit that never happened.
+    /// The pin fails on the standing form, which answers the
+    /// signal case with the exit sentence and the sentinel as
+    /// its number, and on any form that drops the captured
+    /// detail or rewords the real exit sentence.
+    #[test]
+    fn a_doctor_status_read_ended_by_a_signal_answers_without_an_exit_code() {
+        let stack = Path::new("/staged/stack");
+        let worktree = Path::new("/staged/worktree");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error = worktree_has_unsaved_changes(&ended, stack, worktree, false, &[])
+            .expect_err("the doctor status read must refuse");
+        assert_eq!(
+            error.message(),
+            "git status in /staged/worktree ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error = worktree_has_unsaved_changes(&refused, stack, worktree, false, &[])
+            .expect_err("the doctor status read must refuse");
+        assert_eq!(
+            error.message(),
+            "git status in /staged/worktree failed with exit 128, the staged git refused"
+        );
+    }
+
+    /// SY-P157. The prunable worktree read prints its result
+    /// code inside its failure sentence, the shape SY-P35
+    /// repaired at the checked seat, so a git ended by a
+    /// signal there answered with an exit that never happened.
+    /// The pin fails on the standing form, which answers the
+    /// signal case with the exit sentence and the sentinel as
+    /// its number, and on any form that drops the captured
+    /// detail or rewords the real exit sentence.
+    #[test]
+    fn a_prunable_list_ended_by_a_signal_answers_without_an_exit_code() {
+        let repo = Path::new("/staged/repo");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error =
+            prunable_worktrees(&ended, repo).expect_err("the prunable worktree read must refuse");
+        assert_eq!(
+            error.message(),
+            "git worktree list --porcelain -z ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error =
+            prunable_worktrees(&refused, repo).expect_err("the prunable worktree read must refuse");
+        assert_eq!(
+            error.message(),
+            "git worktree list --porcelain -z failed with exit 128, the staged git refused"
+        );
+    }
+
+    /// SY-P157. The checked out branch read prints its result
+    /// code inside its failure sentence, the shape SY-P35
+    /// repaired at the checked seat, so a git ended by a signal
+    /// there answered with an exit that never happened. The pin
+    /// fails on the standing form, which answers the signal
+    /// case with the exit sentence and the sentinel as its
+    /// number, and on any form that drops the captured detail
+    /// or rewords the real exit sentence.
+    #[test]
+    fn a_branch_list_ended_by_a_signal_answers_without_an_exit_code() {
+        let repo = Path::new("/staged/repo");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error = checked_out_switchyard_branches(&ended, repo)
+            .expect_err("the checked out branch read must refuse");
+        assert_eq!(
+            error.message(),
+            "git worktree list --porcelain -z ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error = checked_out_switchyard_branches(&refused, repo)
+            .expect_err("the checked out branch read must refuse");
+        assert_eq!(
+            error.message(),
+            "git worktree list --porcelain -z failed with exit 128, the staged git refused"
+        );
     }
 
     struct ErroringListGit;
