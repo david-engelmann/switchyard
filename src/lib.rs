@@ -4022,6 +4022,12 @@ fn init_stack_with_options_and_git(
                         r"^filter\..*\.(smudge|process|required)$",
                     ],
                 )?;
+                if filter_out.code < 0 {
+                    return Err(Error::plain(format!(
+                        "git config --name-only --get-regexp ended without an exit code, {}",
+                        git_detail(&filter_out)
+                    )));
+                }
                 if filter_out.code != 0
                     && !(filter_out.code == 1 && filter_out.stdout.trim().is_empty())
                 {
@@ -10434,6 +10440,110 @@ mod tests {
             error.message(),
             "git ls-tree on refs/heads/main failed with exit 128, the staged git refused"
         );
+    }
+
+    /// A git seam staging one outcome for the smudge filter
+    /// probe of an init from a source repository and delegating
+    /// every other call to the real git, so a pin can drive the
+    /// init to that probe and stage the one outcome no real
+    /// repository offers.
+    struct FilterProbeGit {
+        code: i32,
+        stderr: &'static str,
+    }
+
+    impl GitRunner for FilterProbeGit {
+        fn result(&self, repo: &Path, args: &[&OsStr]) -> Result<GitOutput> {
+            if args.len() >= 3
+                && args[0] == OsStr::new("config")
+                && args[1] == OsStr::new("--name-only")
+                && args[2] == OsStr::new("--get-regexp")
+            {
+                return Ok(GitOutput {
+                    code: self.code,
+                    stdout_bytes: Vec::new(),
+                    stdout: String::new(),
+                    stderr: self.stderr.to_string(),
+                });
+            }
+            ProcessGit.result(repo, args)
+        }
+    }
+
+    fn staged_source_repo(dir: &Path) -> PathBuf {
+        let src = dir.join("source");
+        fs::create_dir_all(&src).unwrap();
+        git_checked(&ProcessGit, &src, &["init", "-q", "-b", "trunk"]).unwrap();
+        git_checked(
+            &ProcessGit,
+            &src,
+            &["config", "user.email", "synthetic@example.invalid"],
+        )
+        .unwrap();
+        git_checked(&ProcessGit, &src, &["config", "user.name", "synthetic"]).unwrap();
+        fs::write(src.join("README.md"), "Synthetic trunk readme.\n").unwrap();
+        git_checked(&ProcessGit, &src, &["add", "README.md"]).unwrap();
+        git_checked(&ProcessGit, &src, &["commit", "-q", "-m", "Initial commit"]).unwrap();
+        src
+    }
+
+    /// SY-P157. The smudge filter probe of an init from a
+    /// source repository prints its result code inside its
+    /// failure sentence, the shape SY-P35 repaired at the
+    /// checked seat, so a git ended by a signal there answered
+    /// with an exit that never happened. The pin fails on the
+    /// standing form, which answers the signal case with the
+    /// exit sentence and the sentinel as its number, and on any
+    /// form that drops the captured detail or rewords the real
+    /// exit sentence.
+    #[test]
+    fn an_init_filter_probe_ended_by_a_signal_answers_without_an_exit_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "switchyard-unit-test-{}-filter-probe-signal",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = staged_source_repo(&dir);
+        let options = InitOptions {
+            from_repo: Some(src),
+            ..InitOptions::default()
+        };
+        let ended = FilterProbeGit {
+            code: -1,
+            stderr: "the staged git was killed",
+        };
+        let error = init_stack_with_options_and_git(
+            &dir.join("stack-ended"),
+            26000,
+            5,
+            4,
+            &options,
+            &ended,
+        )
+        .expect_err("an init whose filter probe git was killed must refuse");
+        assert_eq!(
+            error.message(),
+            "git config --name-only --get-regexp ended without an exit code, the staged git was killed"
+        );
+        let refused = FilterProbeGit {
+            code: 128,
+            stderr: "the staged git refused",
+        };
+        let error = init_stack_with_options_and_git(
+            &dir.join("stack-refused"),
+            26000,
+            5,
+            4,
+            &options,
+            &refused,
+        )
+        .expect_err("an init whose filter probe git refused must refuse");
+        assert_eq!(
+            error.message(),
+            "git config --name-only --get-regexp failed with exit 128, the staged git refused"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     struct ErroringListGit;
