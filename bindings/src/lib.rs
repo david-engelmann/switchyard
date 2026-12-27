@@ -105,6 +105,13 @@ fn wait_bound(wait: bool, wait_for: Option<&Bound<'_, PyAny>>) -> PyResult<Optio
     }
 }
 
+fn transport_bound(wait: bool, transport: Option<&Py<PyAny>>) -> PyResult<()> {
+    if !wait && transport.is_some() {
+        return Err(RefusalError::new_err("transport stands only beside wait"));
+    }
+    Ok(())
+}
+
 fn optional_ttl_argument(ttl: Option<&Bound<'_, PyAny>>) -> PyResult<Option<i64>> {
     match ttl {
         None => Ok(None),
@@ -396,9 +403,7 @@ fn claim(
     let bound = wait_bound(wait, wait_for.as_ref())?;
     let ttl = optional_ttl_argument(ttl.as_ref())?;
     let poll_ms = poll_ms_argument(wait, block, poll_ms.as_ref())?;
-    if !wait && transport.is_some() {
-        return Err(RefusalError::new_err("transport stands only beside wait"));
-    }
+    transport_bound(wait, transport.as_ref())?;
     let options = ClaimCallOptions { probe_ports, ttl };
     if !wait {
         let (record, _) = py
@@ -467,9 +472,7 @@ fn claim_profile(
     let bound = wait_bound(wait, wait_for.as_ref())?;
     let ttl = optional_ttl_argument(ttl.as_ref())?;
     let poll_ms = poll_ms_argument(wait, block, poll_ms.as_ref())?;
-    if !wait && transport.is_some() {
-        return Err(RefusalError::new_err("transport stands only beside wait"));
-    }
+    transport_bound(wait, transport.as_ref())?;
     let profile = switchyard_core::profile_named(profile).map_err(to_py_error)?;
     let options = ClaimCallOptions { probe_ports, ttl };
     if !wait {
