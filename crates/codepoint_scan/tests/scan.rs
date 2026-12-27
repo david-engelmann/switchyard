@@ -352,6 +352,37 @@ fn codepoint_scan_skips_a_file_with_an_uppercase_binary_suffix() {
 }
 
 #[test]
+fn codepoint_scan_fails_loudly_on_a_file_it_cannot_read() {
+    // SY-P101: the scanner's read failure seat stood exercised by
+    // no pin, every file every scanner pin stages being a readable
+    // regular file, so the seat's refusal could fall silent or
+    // vanish into a skip with every gate standing green. A symlink
+    // whose target does not stand reaches the seat deterministically
+    // on any platform and under any user, where a permission
+    // staging's answer turns on that user. The pin fails for a real
+    // reason on each plausible wrong form, a walk that skipped a
+    // file it could not read answering exit 0 over the clean file,
+    // a walk that treated every symlink as a directory answering
+    // exit 0 without reading the link, and a panic answering 101.
+    let dir = temp_dir("unreadable-file");
+    std::fs::write(dir.join("clean.md"), "clean").unwrap();
+    let link = dir.join("broken.md");
+    std::os::unix::fs::symlink(dir.join("no-such-target"), &link).unwrap();
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 2, "{}", result.stdout);
+    assert!(result.stdout.is_empty(), "{}", result.stdout);
+    let link_path = link.display().to_string();
+    assert!(
+        result
+            .stderr
+            .lines()
+            .any(|line| line.contains("scan error") && line.contains(&link_path)),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
 fn codepoint_scan_counts_dash_files_below_the_root() {
     // SY-P81: the walk's descent into a plain subdirectory stood
     // pinned only in the skip direction, every dash bearing file
