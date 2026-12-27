@@ -351,6 +351,35 @@ fn codepoint_scan_skips_a_file_with_an_uppercase_binary_suffix() {
     assert!(result.stdout.contains("en dash U+2013 count 0"));
 }
 
+#[cfg(unix)]
+#[test]
+fn codepoint_scan_does_not_follow_a_directory_symlink() {
+    // SY-P80: the module doc states the walk follows no directory
+    // symlink, and no pin staged a linked directory, so a walk
+    // rewritten to judge directories by the followed path's type
+    // would read and count a dash file standing outside the staged
+    // tree and pass every pin. This pin links an outside directory
+    // holding a dash file into the scan root beside a clean file
+    // and holds both counts at zero, and the counted control drive
+    // of the outside directory itself proves the dash stands there
+    // to be counted by any walk that reaches it.
+    let base = temp_dir("directory-symlink");
+    let root = base.join("tree");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root.join("clean.md"), "clean").unwrap();
+    std::fs::write(outside.join("note.md"), "a\u{2014}b").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+    let result = scan_tree(&root);
+    assert_eq!(result.status, 0, "{}", result.stdout);
+    assert!(result.stdout.contains("em dash U+2014 count 0"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+    let control_result = scan_tree(&outside);
+    assert_eq!(control_result.status, 1, "{}", control_result.stdout);
+    assert!(control_result.stdout.contains("em dash U+2014 count 1"));
+}
+
 #[test]
 fn codepoint_scan_skips_a_dash_under_every_binary_suffix() {
     // SY-P79: the binary suffix list stands guarded at one of its
