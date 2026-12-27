@@ -2952,6 +2952,13 @@ fn git_detail(result: &GitOutput) -> String {
 fn git_checked<A: AsRef<OsStr>>(git: &dyn GitRunner, repo: &Path, args: &[A]) -> Result<String> {
     let os_args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
     let result = git.result(repo, &os_args)?;
+    if result.code < 0 {
+        return Err(Error::plain(format!(
+            "git {} ended without an exit code, {}",
+            format_git_args(&os_args),
+            git_detail(&result)
+        )));
+    }
     if result.code != 0 {
         return Err(Error::plain(format!(
             "git {} failed with exit {}, {}",
@@ -4738,14 +4745,22 @@ fn write_seed_files(stack: &Path, worktree: &Path, seed_files: &[SeedFile]) -> R
 
 fn require_committed_head(git: &dyn GitRunner, repo: &Path) -> Result<()> {
     let result = git_result(git, repo, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-    if result.code != 0 {
+    if result.code == 0 {
+        return Ok(());
+    }
+    let detail = git_detail(&result);
+    if result.code > 0 && detail.is_empty() {
         return Err(Error::plain(format!(
             "the stack repository at {} has no commits yet, \
              so no claim can branch from it",
             repo.display()
         )));
     }
-    Ok(())
+    Err(Error::plain(format!(
+        "the stack repository at {} has a head that could not be read, {}",
+        repo.display(),
+        detail
+    )))
 }
 
 /// Best effort removal of whatever a failed claim created.
@@ -10225,6 +10240,153 @@ mod tests {
                 "{tag}: the pipe holding descendant kept running"
             );
         }
+    }
+
+    /// A git seam answering every call with one staged output,
+    /// so a pin can stage a git outcome no real repository
+    /// offers, a git ended by a signal among them.
+    struct StagedGit {
+        code: i32,
+        stdout: &'static str,
+        stderr: &'static str,
+    }
+
+    impl GitRunner for StagedGit {
+        fn result(&self, _repo: &Path, _args: &[&OsStr]) -> Result<GitOutput> {
+            Ok(GitOutput {
+                code: self.code,
+                stdout_bytes: self.stdout.as_bytes().to_vec(),
+                stdout: self.stdout.to_string(),
+                stderr: self.stderr.to_string(),
+            })
+        }
+    }
+
+    /// SY-P35. A git ended by a signal carries the runner's
+    /// sentinel code below zero and never exited, so the checked
+    /// form names the ending rather than printing an exit that
+    /// never happened. The pin fails on the standing form, which
+    /// answers the signal case with the exit sentence and the
+    /// sentinel as its number, and on any form that drops the
+    /// captured detail or rewords the real exit sentence.
+    #[test]
+    fn a_git_ended_by_a_signal_answers_without_an_exit_code() {
+        let repo = Path::new("/staged/repo");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error =
+            git_checked(&ended, repo, &["status"]).expect_err("the checked git must refuse");
+        assert_eq!(
+            error.message(),
+            "git status ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error =
+            git_checked(&refused, repo, &["status"]).expect_err("the checked git must refuse");
+        assert_eq!(
+            error.message(),
+            "git status failed with exit 128, the staged git refused"
+        );
+        let clean = StagedGit {
+            code: 0,
+            stdout: "the staged output",
+            stderr: "",
+        };
+        assert_eq!(
+            git_checked(&clean, repo, &["status"]).unwrap(),
+            "the staged output"
+        );
+    }
+
+    /// A git seam whose runner itself fails, so a pin can stage
+    /// the form where git could not be started or could not be
+    /// waited on at all.
+    struct BrokenGit;
+
+    impl GitRunner for BrokenGit {
+        fn result(&self, _repo: &Path, _args: &[&OsStr]) -> Result<GitOutput> {
+            Err(Error::plain("the git runner is broken in this test"))
+        }
+    }
+
+    /// SY-P36. The committed head probe answers its no commits
+    /// sentence only where the probe ran, refused, and left no
+    /// detail of its own, the one case that establishes it. The
+    /// pin fails on the standing form, which answers every
+    /// refusal of the probe with that one sentence, and on any
+    /// form that drops the detail the speaking probe left.
+    #[test]
+    fn a_head_probe_refusal_without_detail_answers_no_commits() {
+        let silent = StagedGit {
+            code: 1,
+            stdout: "",
+            stderr: "",
+        };
+        let error = require_committed_head(&silent, Path::new("/staged/repo"))
+            .expect_err("a repository without commits must refuse");
+        assert_eq!(
+            error.message(),
+            "the stack repository at /staged/repo has no commits yet, so no claim can branch from it"
+        );
+    }
+
+    /// SY-P36. A probe that ran and spoke leaves a head that
+    /// could not be read rather than a repository without
+    /// commits, and its refusal carries what git said. The pin
+    /// fails on the standing form, which answers this case with
+    /// the no commits sentence and discards the detail.
+    #[test]
+    fn a_head_probe_refusal_with_detail_names_the_unreadable_head() {
+        let speaking = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "fatal: the staged repository is damaged",
+        };
+        let error = require_committed_head(&speaking, Path::new("/staged/repo"))
+            .expect_err("an unreadable head must refuse");
+        assert_eq!(
+            error.message(),
+            "the stack repository at /staged/repo has a head that could not be read, fatal: the staged repository is damaged"
+        );
+    }
+
+    /// SY-P36. A probe ended by a signal carries the sentinel
+    /// code below zero, and a repository whose git died may hold
+    /// any number of commits. The pin fails on the standing
+    /// form, which answers this case with the no commits
+    /// sentence.
+    #[test]
+    fn a_head_probe_ended_by_a_signal_names_the_unreadable_head() {
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error = require_committed_head(&ended, Path::new("/staged/repo"))
+            .expect_err("a probe ended by a signal must refuse");
+        assert_eq!(
+            error.message(),
+            "the stack repository at /staged/repo has a head that could not be read, the staged git was killed"
+        );
+    }
+
+    /// SY-P36. Where the runner itself fails, no probe ran and
+    /// no refusal of git stands to judge, so the seat returns
+    /// the runner failure as its own rather than dressing it as
+    /// a repository without commits. The pin fails on any form
+    /// that maps the runner error onto the no commits sentence.
+    #[test]
+    fn a_head_probe_runner_error_returns_as_its_own_failure() {
+        let error = require_committed_head(&BrokenGit, Path::new("/staged/repo"))
+            .expect_err("a broken runner must refuse");
+        assert_eq!(error.message(), "the git runner is broken in this test");
     }
 
     struct ErroringListGit;
