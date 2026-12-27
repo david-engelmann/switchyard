@@ -6794,6 +6794,12 @@ fn prunable_worktrees(git: &dyn GitRunner, repo: &Path) -> Result<Vec<PathBuf>> 
 
 fn checked_out_switchyard_branches(git: &dyn GitRunner, repo: &Path) -> Result<BTreeSet<String>> {
     let out = git_result(git, repo, &["worktree", "list", "--porcelain", "-z"])?;
+    if out.code < 0 {
+        return Err(Error::plain(format!(
+            "git worktree list --porcelain -z ended without an exit code, {}",
+            git_detail(&out)
+        )));
+    }
     if out.code != 0 {
         return Err(Error::plain(format!(
             "git worktree list --porcelain -z failed with exit {}, {}",
@@ -10762,6 +10768,41 @@ mod tests {
         };
         let error = prunable_worktrees(&refused, repo)
             .expect_err("the prunable worktree read must refuse");
+        assert_eq!(
+            error.message(),
+            "git worktree list --porcelain -z failed with exit 128, the staged git refused"
+        );
+    }
+
+    /// SY-P157. The checked out branch read prints its result
+    /// code inside its failure sentence, the shape SY-P35
+    /// repaired at the checked seat, so a git ended by a signal
+    /// there answered with an exit that never happened. The pin
+    /// fails on the standing form, which answers the signal
+    /// case with the exit sentence and the sentinel as its
+    /// number, and on any form that drops the captured detail
+    /// or rewords the real exit sentence.
+    #[test]
+    fn a_branch_list_ended_by_a_signal_answers_without_an_exit_code() {
+        let repo = Path::new("/staged/repo");
+        let ended = StagedGit {
+            code: -1,
+            stdout: "",
+            stderr: "the staged git was killed",
+        };
+        let error = checked_out_switchyard_branches(&ended, repo)
+            .expect_err("the checked out branch read must refuse");
+        assert_eq!(
+            error.message(),
+            "git worktree list --porcelain -z ended without an exit code, the staged git was killed"
+        );
+        let refused = StagedGit {
+            code: 128,
+            stdout: "",
+            stderr: "the staged git refused",
+        };
+        let error = checked_out_switchyard_branches(&refused, repo)
+            .expect_err("the checked out branch read must refuse");
         assert_eq!(
             error.message(),
             "git worktree list --porcelain -z failed with exit 128, the staged git refused"
