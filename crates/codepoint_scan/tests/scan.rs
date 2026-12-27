@@ -198,6 +198,34 @@ fn codepoint_scan_skips_excluded_dirs_below_the_root() {
 }
 
 #[test]
+fn codepoint_scan_skips_the_remaining_excluded_dirs_below_the_root() {
+    // SY-P34: the excluded dirs pin above stages build alone, and
+    // the repo tree pin discriminates target and .git only through
+    // a decode failure, so the five names staged here stood in no
+    // tree any pin scanned. A wrong form of the exclusion list
+    // that dropped or misspelled any of the five counts the dash
+    // staged under it and fails this pin at its exit assertion,
+    // and the clean file at the root holds the drive honest.
+    let dir = temp_dir("excluded-dirs-remaining");
+    std::fs::write(dir.join("clean.md"), "clean").unwrap();
+    for name in [
+        "__pycache__",
+        ".pytest_cache",
+        ".venv",
+        "node_modules",
+        "dist",
+    ] {
+        let excluded = dir.join(name);
+        std::fs::create_dir_all(&excluded).unwrap();
+        std::fs::write(excluded.join("note.md"), "a\u{2014}b").unwrap();
+    }
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 0, "{}", result.stdout);
+    assert!(result.stdout.contains("em dash U+2014 count 0"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+}
+
+#[test]
 fn codepoint_scan_fails_loudly_on_undecodable_input() {
     let dir = temp_dir("undecodable");
     std::fs::write(dir.join("note.md"), b"\xff\xfe not utf-8").unwrap();
