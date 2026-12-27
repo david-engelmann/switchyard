@@ -198,6 +198,45 @@ fn codepoint_scan_skips_excluded_dirs_below_the_root() {
 }
 
 #[test]
+fn codepoint_scan_reports_per_file_counts_over_two_dash_files() {
+    // SY-P60: every standing pin stages at most one file carrying
+    // a dash and asserts the totals with a name containment, so a
+    // scanner printing its running totals in its hit lines, or the
+    // two counts exchanged there, or one that stopped after the
+    // first dash file, passed every pin. This pin stages two files
+    // with distinct counts of both dashes and asserts both hit
+    // lines whole with their per file counts beside the totals, so
+    // each of those wrong forms fails it.
+    let dir = temp_dir("two-dash-files");
+    std::fs::write(
+        dir.join("first.md"),
+        "one \u{2014} two \u{2014} three \u{2013} four",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("second.md"),
+        "one \u{2013} two \u{2013} three \u{2013} four \u{2014} five",
+    )
+    .unwrap();
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 1, "{}", result.stdout);
+    let first_line = format!("{}: em dash 2, en dash 1", dir.join("first.md").display());
+    let second_line = format!("{}: em dash 1, en dash 3", dir.join("second.md").display());
+    assert!(
+        result.stdout.lines().any(|line| line == first_line),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result.stdout.lines().any(|line| line == second_line),
+        "{}",
+        result.stdout
+    );
+    assert!(result.stdout.contains("em dash U+2014 count 3"));
+    assert!(result.stdout.contains("en dash U+2013 count 4"));
+}
+
+#[test]
 fn codepoint_scan_skips_the_remaining_excluded_dirs_below_the_root() {
     // SY-P34: the excluded dirs pin above stages build alone, and
     // the repo tree pin discriminates target and .git only through
