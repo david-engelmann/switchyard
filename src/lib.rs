@@ -10591,8 +10591,10 @@ mod tests {
         rec.expires_at = Some(rec.claimed_at.clone());
         let instant = rec.claimed_at.clone();
         let wt_path = stack.join(&rec.worktree);
-        let error = sweep_expired_claims_fs(&mut data, &stack, &instant, None, git)
-            .expect_err("a sweep whose remove git failed must refuse");
+        let error = match sweep_expired_claims_fs(&mut data, &stack, &instant, None, git) {
+            Ok(_) => panic!("a sweep whose remove git failed must refuse"),
+            Err(error) => error,
+        };
         (error.message().to_string(), wt_path)
     }
 
