@@ -6467,8 +6467,16 @@ fn publish_expired_claim_sweep_only(
         serve_offers(data, stack, explicit_instant, config, git, prober)?;
     let published = (|| -> Result<()> {
         append_claim_expiries(stack, claim_lines)?;
-        append_leavings(stack, instant, "expired", expired_waits, None)?;
-        append_leavings(stack, instant, "furnished", &furnished, Some(&spans))?;
+        let digests = recover_leaving_digests(stack, &[expired_waits, furnished.as_slice()]);
+        append_leavings_with_digests(stack, instant, "expired", expired_waits, None, &digests)?;
+        append_leavings_with_digests(
+            stack,
+            instant,
+            "furnished",
+            &furnished,
+            Some(&spans),
+            &digests,
+        )?;
         lock.verify_current()?;
         saver(stack, data)?;
         Ok(())
@@ -6605,8 +6613,17 @@ fn release_report_with_options_and_git(
             serve_offers(&mut data, &stack, None, config.as_ref(), git, prober)?;
         let published = (|| -> Result<()> {
             append_claim_expiries(&stack, &claim_lines)?;
-            append_leavings(&stack, &instant, "expired", &expired, None)?;
-            append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
+            let digests =
+                recover_leaving_digests(&stack, &[expired.as_slice(), furnished.as_slice()]);
+            append_leavings_with_digests(&stack, &instant, "expired", &expired, None, &digests)?;
+            append_leavings_with_digests(
+                &stack,
+                &instant,
+                "furnished",
+                &furnished,
+                Some(&spans),
+                &digests,
+            )?;
             lock.verify_current()?;
             saver(&stack, &data)?;
             Ok(())
@@ -6630,15 +6647,31 @@ fn release_report_with_options_and_git(
         };
         let published = (|| -> Result<()> {
             append_claim_expiries(&stack, &claim_lines)?;
-            append_leavings(&stack, &instant, "expired", &expired, None)?;
-            append_leavings(
+            let digests = recover_leaving_digests(
+                &stack,
+                &[
+                    expired.as_slice(),
+                    std::slice::from_ref(&wait),
+                    furnished.as_slice(),
+                ],
+            );
+            append_leavings_with_digests(&stack, &instant, "expired", &expired, None, &digests)?;
+            append_leavings_with_digests(
                 &stack,
                 &instant,
                 "cancelled",
                 std::slice::from_ref(&wait),
                 None,
+                &digests,
             )?;
-            append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
+            append_leavings_with_digests(
+                &stack,
+                &instant,
+                "furnished",
+                &furnished,
+                Some(&spans),
+                &digests,
+            )?;
             lock.verify_current()?;
             saver(&stack, &data)?;
             Ok(())
@@ -7583,8 +7616,24 @@ fn poll_wait_step_with(
     if let Some(record) = data.claims.get(agent).cloned() {
         let published = (|| -> Result<()> {
             append_claim_expiries(&stack, &claim_lines)?;
-            append_leavings(&stack, &instant, "expired", &expired_waits, None)?;
-            append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
+            let digests =
+                recover_leaving_digests(&stack, &[expired_waits.as_slice(), furnished.as_slice()]);
+            append_leavings_with_digests(
+                &stack,
+                &instant,
+                "expired",
+                &expired_waits,
+                None,
+                &digests,
+            )?;
+            append_leavings_with_digests(
+                &stack,
+                &instant,
+                "furnished",
+                &furnished,
+                Some(&spans),
+                &digests,
+            )?;
             lock.verify_current()?;
             saver(&stack, &data)?;
             Ok(())
@@ -7600,14 +7649,37 @@ fn poll_wait_step_with(
             data.wait_claim_ttls.remove(agent);
             let published = (|| -> Result<()> {
                 append_claim_expiries(&stack, &claim_lines)?;
-                append_leavings(&stack, &instant, "expired", &expired_waits, None)?;
-                append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
-                append_leavings(
+                let digests = recover_leaving_digests(
+                    &stack,
+                    &[
+                        expired_waits.as_slice(),
+                        furnished.as_slice(),
+                        std::slice::from_ref(&wait),
+                    ],
+                );
+                append_leavings_with_digests(
+                    &stack,
+                    &instant,
+                    "expired",
+                    &expired_waits,
+                    None,
+                    &digests,
+                )?;
+                append_leavings_with_digests(
+                    &stack,
+                    &instant,
+                    "furnished",
+                    &furnished,
+                    Some(&spans),
+                    &digests,
+                )?;
+                append_leavings_with_digests(
                     &stack,
                     &instant,
                     "cancelled",
                     std::slice::from_ref(&wait),
                     None,
+                    &digests,
                 )?;
                 lock.verify_current()?;
                 saver(&stack, &data)?;
@@ -7621,8 +7693,26 @@ fn poll_wait_step_with(
         if !claim_lines.is_empty() || !expired_waits.is_empty() {
             let published = (|| -> Result<()> {
                 append_claim_expiries(&stack, &claim_lines)?;
-                append_leavings(&stack, &instant, "expired", &expired_waits, None)?;
-                append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
+                let digests = recover_leaving_digests(
+                    &stack,
+                    &[expired_waits.as_slice(), furnished.as_slice()],
+                );
+                append_leavings_with_digests(
+                    &stack,
+                    &instant,
+                    "expired",
+                    &expired_waits,
+                    None,
+                    &digests,
+                )?;
+                append_leavings_with_digests(
+                    &stack,
+                    &instant,
+                    "furnished",
+                    &furnished,
+                    Some(&spans),
+                    &digests,
+                )?;
                 lock.verify_current()?;
                 saver(&stack, &data)?;
                 Ok(())
@@ -7636,8 +7726,24 @@ fn poll_wait_step_with(
     if !claim_lines.is_empty() || !expired_waits.is_empty() {
         let published = (|| -> Result<()> {
             append_claim_expiries(&stack, &claim_lines)?;
-            append_leavings(&stack, &instant, "expired", &expired_waits, None)?;
-            append_leavings(&stack, &instant, "furnished", &furnished, Some(&spans))?;
+            let digests =
+                recover_leaving_digests(&stack, &[expired_waits.as_slice(), furnished.as_slice()]);
+            append_leavings_with_digests(
+                &stack,
+                &instant,
+                "expired",
+                &expired_waits,
+                None,
+                &digests,
+            )?;
+            append_leavings_with_digests(
+                &stack,
+                &instant,
+                "furnished",
+                &furnished,
+                Some(&spans),
+                &digests,
+            )?;
             lock.verify_current()?;
             saver(&stack, &data)?;
             Ok(())
@@ -8353,22 +8459,43 @@ fn decide_queue_line(
     }
 }
 
+/// Recover the request digest pairs of every leaving wait of
+/// one act in one backwards scan of the queue log, over the
+/// union of the act's leaving lists. The recovery decides each
+/// agent on its own, from the line nearest the end of the log
+/// that can decide it, so the union scan answers the same pair
+/// for an agent as the scan of that agent's own list answers.
+/// The lists of one act never name one agent twice: the expired
+/// list is the partition fn sweep_expired removed from the
+/// registry before fn serve_offers drew the furnished list from
+/// the waits that remained, and a cancelled wait stands in no
+/// other list of its act, so no leaving line an earlier append
+/// of the act writes can decide a later list's agent.
+fn recover_leaving_digests(stack: &Path, lists: &[&[Wait]]) -> BTreeMap<String, (String, usize)> {
+    let wanted: BTreeSet<&str> = lists
+        .iter()
+        .flat_map(|list| list.iter().map(|wait| wait.agent.as_str()))
+        .collect();
+    queued_digests(stack, &wanted)
+}
+
 /// Append the leaving lines of one locked act to the queue log,
-/// in the order the waits stand in the given list, recovering
-/// each wait's request digest from its joining line and carrying
-/// the furnished span where the act furnished the wait.
-fn append_leavings(
+/// in the order the waits stand in the given list, carrying the
+/// furnished span where the act furnished the wait and each
+/// wait's request digest pair from the recovered map the act
+/// hands in, recovered once for the whole act by
+/// fn recover_leaving_digests.
+fn append_leavings_with_digests(
     stack: &Path,
     at: &str,
     kind: &'static str,
     waits: &[Wait],
     furnished_spans: Option<&BTreeMap<String, (i64, i64)>>,
+    digests: &BTreeMap<String, (String, usize)>,
 ) -> Result<()> {
     if waits.is_empty() {
         return Ok(());
     }
-    let wanted: BTreeSet<&str> = waits.iter().map(|wait| wait.agent.as_str()).collect();
-    let digests = queued_digests(stack, &wanted);
     for wait in waits {
         let mut line = QueueLine::for_wait(at, kind, wait);
         if let Some((digest, bytes)) = digests.get(&wait.agent) {
@@ -8381,6 +8508,29 @@ fn append_leavings(
         line.append(stack)?;
     }
     Ok(())
+}
+
+/// Append the leaving lines of one locked act to the queue log,
+/// in the order the waits stand in the given list, recovering
+/// each wait's request digest from its joining line and carrying
+/// the furnished span where the act furnished the wait. The
+/// recovering form serves the acts that append one list; an act
+/// appending more than one list recovers once over the union of
+/// its lists through fn recover_leaving_digests and appends
+/// through fn append_leavings_with_digests.
+fn append_leavings(
+    stack: &Path,
+    at: &str,
+    kind: &'static str,
+    waits: &[Wait],
+    furnished_spans: Option<&BTreeMap<String, (i64, i64)>>,
+) -> Result<()> {
+    if waits.is_empty() {
+        return Ok(());
+    }
+    let wanted: BTreeSet<&str> = waits.iter().map(|wait| wait.agent.as_str()).collect();
+    let digests = queued_digests(stack, &wanted);
+    append_leavings_with_digests(stack, at, kind, waits, furnished_spans, &digests)
 }
 
 /// Settle the profile of a routed claim from its consultation, in
