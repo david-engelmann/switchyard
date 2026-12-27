@@ -352,6 +352,27 @@ fn codepoint_scan_skips_a_file_with_an_uppercase_binary_suffix() {
 }
 
 #[test]
+fn codepoint_scan_skips_an_excluded_dir_below_the_first_level() {
+    // SY-P102: the excluded directory name test stands applied at
+    // every level of the walk, and the standing pin stages its
+    // build directory directly below the root alone, a shape that
+    // cannot discriminate a form that tested names among the
+    // root's own entries and never below them. This pin stages the
+    // dash file two levels down, inside a build directory below an
+    // ordinary directory, so that wrong form counts the dash and
+    // answers exit 1 here.
+    let dir = temp_dir("excluded-dirs-deep");
+    let nested = dir.join("ordinary").join("build");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("note.md"), "a\u{2014}b").unwrap();
+    std::fs::write(dir.join("clean.md"), "clean").unwrap();
+    let result = scan_tree(&dir);
+    assert_eq!(result.status, 0, "{}", result.stdout);
+    assert!(result.stdout.contains("em dash U+2014 count 0"));
+    assert!(result.stdout.contains("en dash U+2013 count 0"));
+}
+
+#[test]
 fn codepoint_scan_fails_loudly_on_a_file_it_cannot_read() {
     // SY-P101: the scanner's read failure seat stood exercised by
     // no pin, every file every scanner pin stages being a readable
