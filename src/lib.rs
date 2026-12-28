@@ -10090,6 +10090,50 @@ mod tests {
             .any(|(key, value)| key == "SWITCHYARD_UNRELATED_MARKER" && value == "kept"));
     }
 
+    // The two scrub pins above build their fixture and their
+    // expectations from the constants they guard, so a name
+    // added to either list or dropped from either list moves
+    // the fixture and the expectation together and passes both
+    // pins whole. This pin carries the membership as literals,
+    // so a name added, dropped, or renamed in either list
+    // fails against words standing in the pin itself. It also
+    // carries GIT_CONFIG_GLOBAL, which stands in neither list,
+    // and asserts the name passes the filter with its value
+    // standing, the passage the harness seats its own global
+    // configuration through.
+    #[test]
+    fn the_git_scrub_lists_carry_their_pinned_membership() {
+        assert_eq!(
+            GIT_LOCATION_VARIABLES,
+            [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_NAMESPACE",
+            ]
+        );
+        assert_eq!(
+            GIT_CONFIG_VARIABLES,
+            [
+                "GIT_COMMON_DIR",
+                "GIT_CONFIG",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT",
+                "GIT_CEILING_DIRECTORIES",
+                "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+            ]
+        );
+        let env = git_env_from([(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            "/fixture/gitconfig".to_string(),
+        )]);
+        assert!(env
+            .iter()
+            .any(|(key, value)| key == "GIT_CONFIG_GLOBAL" && value == "/fixture/gitconfig"));
+    }
+
     #[test]
     fn a_git_call_that_times_out_is_a_clean_error() {
         let dir = std::env::temp_dir().join(format!(
