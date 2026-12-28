@@ -297,6 +297,10 @@ pub fn branch_name(agent: &str) -> String {
     format!("switchyard/{agent}")
 }
 
+fn worktree_name(agent: &str) -> String {
+    format!("{WORKTREES_NAME}/{agent}")
+}
+
 pub fn database_name(agent: &str) -> String {
     format!("switchyard_{}", agent.replace('-', "_"))
 }
@@ -591,7 +595,7 @@ fn exact_keys(pairs: &[(String, JVal)], expected: &[&str]) -> bool {
 }
 
 fn derived_fields(agent: &str) -> [(&'static str, String); 4] {
-    let worktree = format!("{WORKTREES_NAME}/{agent}");
+    let worktree = worktree_name(agent);
     [
         ("branch", branch_name(agent)),
         ("worktree", worktree.clone()),
@@ -5666,7 +5670,7 @@ fn furnish_claim_on_span(
     let seed_files = config.map(|cfg| cfg.seed_files.as_slice()).unwrap_or(&[]);
     let repo = stack.join(REPO_NAME);
     let branch = branch_name(agent);
-    let worktree_rel = format!("{WORKTREES_NAME}/{agent}");
+    let worktree_rel = worktree_name(agent);
     let worktree = stack.join(&worktree_rel);
     let env_rel = format!("{worktree_rel}/{ENV_NAME}");
     let record = Record {
