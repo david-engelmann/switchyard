@@ -350,10 +350,11 @@ def test_a_transport_beside_a_claim_that_does_not_wait_is_refused(tmp_path):
 
     with pytest.raises(switchyard.RefusalError) as caught:
         switchyard.claim(stack, "alpha", transport=judge)
-    assert "transport" in str(caught.value)
+    assert str(caught.value) == "transport stands only beside wait"
 
-    with pytest.raises(switchyard.RefusalError):
+    with pytest.raises(switchyard.RefusalError) as profiled:
         switchyard.claim_profile(stack, "alpha", "lean", transport=judge)
+    assert str(profiled.value) == "transport stands only beside wait"
 
     assert switchyard.list(stack) == []
 

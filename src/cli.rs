@@ -811,6 +811,14 @@ fn run_judge_command(
     )
 }
 
+fn judge_deadline_sentence(program: &OsStr, timeout: Duration) -> String {
+    let display = Path::new(program).display();
+    format!(
+        "the judge command {display} did not finish inside the deadline of {} seconds",
+        timeout.as_secs()
+    )
+}
+
 fn run_judge_command_within(
     program: &OsStr,
     args: &[OsString],
@@ -851,10 +859,7 @@ fn run_judge_command_within(
     let status = match crate::await_child(child, wait_budget, &group_guard) {
         crate::ChildWait::Exited(status) => status,
         crate::ChildWait::TimedOut => {
-            return Err(format!(
-                "the judge command {display} did not finish inside the deadline of {} seconds",
-                timeout.as_secs()
-            ));
+            return Err(judge_deadline_sentence(program, timeout));
         }
         crate::ChildWait::Failed(exc) => {
             return Err(format!(
@@ -875,10 +880,7 @@ fn run_judge_command_within(
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             crate::kill_group(pid);
-            return Err(format!(
-                "the judge command {display} did not finish inside the deadline of {} seconds",
-                timeout.as_secs()
-            ));
+            return Err(judge_deadline_sentence(program, timeout));
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             return Err("the judge writer thread failed".to_string());
@@ -889,10 +891,7 @@ fn run_judge_command_within(
         Ok(carried) => carried,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             crate::kill_group(pid);
-            return Err(format!(
-                "the judge command {display} did not finish inside the deadline of {} seconds",
-                timeout.as_secs()
-            ));
+            return Err(judge_deadline_sentence(program, timeout));
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             return Err("the judge reader thread failed".to_string());
