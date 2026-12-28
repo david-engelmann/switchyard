@@ -166,6 +166,17 @@ fn corrupt(path: &Path, why: impl fmt::Display) -> Error {
     Error::Corrupt(format!("registry at {} is corrupt, {why}", path.display()))
 }
 
+/// The refusal of a recorded claim carrying a field that is
+/// not sound, in the one wording both field loops of the
+/// registry reader return it in. The text field loop answers
+/// it for a field that is missing or empty and the port field
+/// loop answers it for a field that is not an integer, and
+/// which loop a caller meets is decided by the failing
+/// field's kind alone.
+fn claim_field_unsound_error(path: &Path, agent: &str, key: &str) -> Error {
+    corrupt(path, format!("the claim for {agent} has no sound {key}"))
+}
+
 fn corrupt_config(path: &Path, why: impl fmt::Display) -> Error {
     Error::Corrupt(format!("config at {} is corrupt, {why}", path.display()))
 }
@@ -704,12 +715,7 @@ fn validate_registry(data: &JVal, path: &Path) -> Result<Registry> {
         for key in ["branch", "worktree", "database", "env_file", "claimed_at"] {
             match field(key).as_str() {
                 Some(text) if !text.is_empty() => {}
-                _ => {
-                    return Err(corrupt(
-                        path,
-                        format!("the claim for {agent} has no sound {key}"),
-                    ))
-                }
+                _ => return Err(claim_field_unsound_error(path, agent, key)),
             }
         }
         for (key, expected) in derived_fields(agent) {
@@ -767,12 +773,7 @@ fn validate_registry(data: &JVal, path: &Path) -> Result<Registry> {
         for (slot, key) in ports.iter_mut().zip(["port_start", "port_end"].iter()) {
             match field(key).as_int() {
                 Some(value) => *slot = value,
-                None => {
-                    return Err(corrupt(
-                        path,
-                        format!("the claim for {agent} has no sound {key}"),
-                    ))
-                }
+                None => return Err(claim_field_unsound_error(path, agent, key)),
             }
         }
         let (port_start, port_end) = (ports[0], ports[1]);
