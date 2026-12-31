@@ -250,11 +250,20 @@ fn is_remote_repo_spec(source: &Path) -> bool {
 /// Quote a string the way Python's repr quotes it, for the error
 /// messages that interpolate a caller supplied agent name.
 fn py_repr(text: &str) -> String {
-    let mut out = String::from("'");
+    let double = text.contains('\'') && !text.contains('"');
+    let delimiter = if double { '"' } else { '\'' };
+    let mut out = String::new();
+    out.push(delimiter);
     for ch in text.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
+            '\'' => {
+                if double {
+                    out.push('\'');
+                } else {
+                    out.push_str("\\'");
+                }
+            }
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -264,7 +273,7 @@ fn py_repr(text: &str) -> String {
             ch => out.push(ch),
         }
     }
-    out.push('\'');
+    out.push(delimiter);
     out
 }
 
@@ -2105,7 +2114,7 @@ fn locked(stack: &Path) -> Result<Locked> {
     }
     Err(Error::plain(format!(
         "the lock file at {} kept being replaced while it was being locked, \
-         so nothing was changed",
+         so the registry was left unchanged",
         lock_path.display()
     )))
 }
@@ -2180,7 +2189,7 @@ fn locked_for_doctor(stack: &Path, mutating: bool) -> Result<Option<Locked>> {
     }
     Err(Error::plain(format!(
         "the lock file at {} kept being replaced while it was being locked, \
-         so nothing was changed",
+         so the registry was left unchanged",
         lock_path.display()
     )))
 }
@@ -8271,6 +8280,25 @@ impl RoutingLine {
         }
     }
 
+    /// A line for one routed claim whose consultation stands
+    /// behind it, standing with the consultation's verdict and
+    /// confidence and fallback filled, for the caller to add the
+    /// one outcome field its own seat records.
+    fn from_consultation(
+        agent: &str,
+        description: &str,
+        model: Option<String>,
+        verdict: Option<String>,
+        confidence: Option<f64>,
+        fallback: Fallback,
+    ) -> RoutingLine {
+        let mut line = RoutingLine::new(agent, description, model);
+        line.verdict = verdict;
+        line.confidence = confidence;
+        line.fallback = fallback;
+        line
+    }
+
     fn append(&self, stack: &Path) -> Result<()> {
         append_log_line(stack, self.fields(), ROUTING_LOG_NAME, "routing")
     }
@@ -9073,10 +9101,14 @@ fn refuse_after_consultation(
     fallback: Fallback,
     refusal: &str,
 ) -> Result<()> {
-    let mut line = RoutingLine::new(agent, description, model.clone());
-    line.verdict = verdict.clone();
-    line.confidence = confidence;
-    line.fallback = fallback;
+    let mut line = RoutingLine::from_consultation(
+        agent,
+        description,
+        model.clone(),
+        verdict.clone(),
+        confidence,
+        fallback,
+    );
     line.refusal = Some(refusal.to_string());
     line.append(stack)
 }
@@ -9257,10 +9289,14 @@ fn claim_routed_with_call_full(
     let span = match select_span(&data, settled.draw(), effective_probe, prober) {
         Ok(span) => span,
         Err(shortage) => {
-            let mut line = RoutingLine::new(agent, description, model.clone());
-            line.verdict = verdict.clone();
-            line.confidence = confidence;
-            line.fallback = fallback;
+            let mut line = RoutingLine::from_consultation(
+                agent,
+                description,
+                model.clone(),
+                verdict.clone(),
+                confidence,
+                fallback,
+            );
             line.refusal = Some("pool".to_string());
             line.append(&stack)?;
             return Err(Error::plain(match (fallback == Fallback::None, shortage) {
@@ -9283,10 +9319,8 @@ fn claim_routed_with_call_full(
             }));
         }
     };
-    let mut line = RoutingLine::new(agent, description, model);
-    line.verdict = verdict;
-    line.confidence = confidence;
-    line.fallback = fallback;
+    let mut line =
+        RoutingLine::from_consultation(agent, description, model, verdict, confidence, fallback);
     line.allocated = Some(settled.name().to_string());
     let record = allocate_locked(AllocParts {
         stack: &stack,
@@ -9700,10 +9734,14 @@ fn waiting_phase(
     }
     if let Err(exc) = refuse_queue_full(&data) {
         if let Some(routed) = routed {
-            let mut line = RoutingLine::new(agent, routed.description, routed.model.clone());
-            line.verdict = routed.verdict.clone();
-            line.confidence = routed.confidence;
-            line.fallback = routed.fallback;
+            let mut line = RoutingLine::from_consultation(
+                agent,
+                routed.description,
+                routed.model.clone(),
+                routed.verdict.clone(),
+                routed.confidence,
+                routed.fallback,
+            );
             line.refusal = Some("queue full".to_string());
             line.append(stack)?;
         }
@@ -9712,10 +9750,14 @@ fn waiting_phase(
     let effective_probe = probe_ports || config.as_ref().is_some_and(|cfg| cfg.probe_ports);
     if let Ok(span) = select_span(&data, draw, effective_probe, prober) {
         let line = routed.map(|routed| {
-            let mut line = RoutingLine::new(agent, routed.description, routed.model.clone());
-            line.verdict = routed.verdict.clone();
-            line.confidence = routed.confidence;
-            line.fallback = routed.fallback;
+            let mut line = RoutingLine::from_consultation(
+                agent,
+                routed.description,
+                routed.model.clone(),
+                routed.verdict.clone(),
+                routed.confidence,
+                routed.fallback,
+            );
             line.allocated = Some(routed.settled.name().to_string());
             line
         });
@@ -10020,10 +10062,8 @@ fn claim_routed_waiting_with_call_full(
         WaitingPhase::Allocated(record) => return Ok((ClaimOutcome::Claim(record), all_failures)),
         WaitingPhase::Standing(standing) => standing,
     };
-    let mut routing_line = RoutingLine::new(agent, description, model);
-    routing_line.verdict = verdict;
-    routing_line.confidence = confidence;
-    routing_line.fallback = fallback;
+    let mut routing_line =
+        RoutingLine::from_consultation(agent, description, model, verdict, confidence, fallback);
     routing_line.refusal = Some("queued".to_string());
     let wait = record_wait(
         &stack,

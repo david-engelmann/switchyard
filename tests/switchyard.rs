@@ -1178,6 +1178,42 @@ fn agent_names_with_c1_controls_are_quoted_escaped_in_the_refusal() {
     assert_eq!(snapshot(&stack), before);
 }
 
+// SY-10, the quoting of a refused name follows repr's delimiter rule
+
+#[test]
+fn agent_names_with_quotes_are_quoted_the_way_repr_quotes_them() {
+    // The main case and its two controls divide the plausible
+    // wrong repairs between them. A port that always double
+    // quotes fails the double quote control, a port that changes
+    // the delimiter but still escapes the single quote standing
+    // inside it fails the main case, and a port that escapes the
+    // double quote standing inside fails both controls.
+    let stack = stack_fixture();
+    let before = snapshot(&stack);
+    let (code, _, err) = run_cli(&["claim", "a'b", "--stack", &stack.to_string_lossy()]);
+    assert_ne!(code, 0);
+    assert!(err.contains("invalid agent name"), "{err}");
+    assert!(err.contains("\"a'b\""), "{err}");
+    assert!(!err.contains("'a\\'b'"), "{err}");
+    assert_eq!(snapshot(&stack), before);
+
+    let stack = stack_fixture();
+    let before = snapshot(&stack);
+    let (code, _, err) = run_cli(&["claim", "a\"b", "--stack", &stack.to_string_lossy()]);
+    assert_ne!(code, 0);
+    assert!(err.contains("invalid agent name"), "{err}");
+    assert!(err.contains("'a\"b'"), "{err}");
+    assert_eq!(snapshot(&stack), before);
+
+    let stack = stack_fixture();
+    let before = snapshot(&stack);
+    let (code, _, err) = run_cli(&["claim", "a'b\"c", "--stack", &stack.to_string_lossy()]);
+    assert_ne!(code, 0);
+    assert!(err.contains("invalid agent name"), "{err}");
+    assert!(err.contains("'a\\'b\"c'"), "{err}");
+    assert_eq!(snapshot(&stack), before);
+}
+
 #[test]
 fn a_claim_ignores_git_location_variables_from_the_caller() {
     let base = temp_dir("git-env");
