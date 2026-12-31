@@ -250,11 +250,20 @@ fn is_remote_repo_spec(source: &Path) -> bool {
 /// Quote a string the way Python's repr quotes it, for the error
 /// messages that interpolate a caller supplied agent name.
 fn py_repr(text: &str) -> String {
-    let mut out = String::from("'");
+    let double = text.contains('\'') && !text.contains('"');
+    let delimiter = if double { '"' } else { '\'' };
+    let mut out = String::new();
+    out.push(delimiter);
     for ch in text.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
+            '\'' => {
+                if double {
+                    out.push('\'');
+                } else {
+                    out.push_str("\\'");
+                }
+            }
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -264,7 +273,7 @@ fn py_repr(text: &str) -> String {
             ch => out.push(ch),
         }
     }
-    out.push('\'');
+    out.push(delimiter);
     out
 }
 
