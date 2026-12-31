@@ -166,6 +166,17 @@ fn corrupt(path: &Path, why: impl fmt::Display) -> Error {
     Error::Corrupt(format!("registry at {} is corrupt, {why}", path.display()))
 }
 
+/// The refusal of a recorded claim carrying a field that is
+/// not sound, in the one wording both field loops of the
+/// registry reader return it in. The text field loop answers
+/// it for a field that is missing or empty and the port field
+/// loop answers it for a field that is not an integer, and
+/// which loop a caller meets is decided by the failing
+/// field's kind alone.
+fn claim_field_unsound_error(path: &Path, agent: &str, key: &str) -> Error {
+    corrupt(path, format!("the claim for {agent} has no sound {key}"))
+}
+
 fn corrupt_config(path: &Path, why: impl fmt::Display) -> Error {
     Error::Corrupt(format!("config at {} is corrupt, {why}", path.display()))
 }
@@ -284,6 +295,10 @@ pub fn validate_agent_name(agent: &str) -> Result<()> {
 
 pub fn branch_name(agent: &str) -> String {
     format!("switchyard/{agent}")
+}
+
+fn worktree_name(agent: &str) -> String {
+    format!("{WORKTREES_NAME}/{agent}")
 }
 
 pub fn database_name(agent: &str) -> String {
@@ -580,7 +595,7 @@ fn exact_keys(pairs: &[(String, JVal)], expected: &[&str]) -> bool {
 }
 
 fn derived_fields(agent: &str) -> [(&'static str, String); 4] {
-    let worktree = format!("{WORKTREES_NAME}/{agent}");
+    let worktree = worktree_name(agent);
     [
         ("branch", branch_name(agent)),
         ("worktree", worktree.clone()),
@@ -704,12 +719,7 @@ fn validate_registry(data: &JVal, path: &Path) -> Result<Registry> {
         for key in ["branch", "worktree", "database", "env_file", "claimed_at"] {
             match field(key).as_str() {
                 Some(text) if !text.is_empty() => {}
-                _ => {
-                    return Err(corrupt(
-                        path,
-                        format!("the claim for {agent} has no sound {key}"),
-                    ))
-                }
+                _ => return Err(claim_field_unsound_error(path, agent, key)),
             }
         }
         for (key, expected) in derived_fields(agent) {
@@ -767,12 +777,7 @@ fn validate_registry(data: &JVal, path: &Path) -> Result<Registry> {
         for (slot, key) in ports.iter_mut().zip(["port_start", "port_end"].iter()) {
             match field(key).as_int() {
                 Some(value) => *slot = value,
-                None => {
-                    return Err(corrupt(
-                        path,
-                        format!("the claim for {agent} has no sound {key}"),
-                    ))
-                }
+                None => return Err(claim_field_unsound_error(path, agent, key)),
             }
         }
         let (port_start, port_end) = (ports[0], ports[1]);
@@ -5665,7 +5670,7 @@ fn furnish_claim_on_span(
     let seed_files = config.map(|cfg| cfg.seed_files.as_slice()).unwrap_or(&[]);
     let repo = stack.join(REPO_NAME);
     let branch = branch_name(agent);
-    let worktree_rel = format!("{WORKTREES_NAME}/{agent}");
+    let worktree_rel = worktree_name(agent);
     let worktree = stack.join(&worktree_rel);
     let env_rel = format!("{worktree_rel}/{ENV_NAME}");
     let record = Record {
@@ -10088,6 +10093,50 @@ mod tests {
         assert!(env
             .iter()
             .any(|(key, value)| key == "SWITCHYARD_UNRELATED_MARKER" && value == "kept"));
+    }
+
+    // The two scrub pins above build their fixture and their
+    // expectations from the constants they guard, so a name
+    // added to either list or dropped from either list moves
+    // the fixture and the expectation together and passes both
+    // pins whole. This pin carries the membership as literals,
+    // so a name added, dropped, or renamed in either list
+    // fails against words standing in the pin itself. It also
+    // carries GIT_CONFIG_GLOBAL, which stands in neither list,
+    // and asserts the name passes the filter with its value
+    // standing, the passage the harness seats its own global
+    // configuration through.
+    #[test]
+    fn the_git_scrub_lists_carry_their_pinned_membership() {
+        assert_eq!(
+            GIT_LOCATION_VARIABLES,
+            [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_NAMESPACE",
+            ]
+        );
+        assert_eq!(
+            GIT_CONFIG_VARIABLES,
+            [
+                "GIT_COMMON_DIR",
+                "GIT_CONFIG",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT",
+                "GIT_CEILING_DIRECTORIES",
+                "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+            ]
+        );
+        let env = git_env_from([(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            "/fixture/gitconfig".to_string(),
+        )]);
+        assert!(env
+            .iter()
+            .any(|(key, value)| key == "GIT_CONFIG_GLOBAL" && value == "/fixture/gitconfig"));
     }
 
     #[test]
