@@ -512,6 +512,12 @@ fn wait_record_corruptions_refuse_as_corrupt_and_change_nothing() {
     let mut scored_none = staged_wait("waiter", "standard", None);
     scored_none["fallback"] = "none".into();
     corruptions.push(("the word none beside no score", scored_none));
+    let mut named_model = staged_wait("waiter", "standard", None);
+    named_model["model"] = "jev-1.13.0".into();
+    corruptions.push(("a model standing beside the word no transport", named_model));
+    let mut nulled_model = good.clone();
+    nulled_model["model"] = serde_json::Value::Null;
+    corruptions.push(("no model beside a scored wait", nulled_model));
     for (name, entry) in corruptions {
         let stack = default_stack("record-corrupt");
         claim(&stack, "holder").unwrap();

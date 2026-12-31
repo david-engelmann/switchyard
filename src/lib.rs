@@ -1038,6 +1038,12 @@ fn validate_waits(
                 "a wait carries a score beside a fallback word that is not none, or no score beside the word none",
             ));
         }
+        if model.is_some() == (fallback == "no transport") {
+            return Err(corrupt(
+                path,
+                "a wait carries a model beside the word no transport, or no model beside a word that names a consultation",
+            ));
+        }
         waits.push(Wait {
             agent,
             profile,
