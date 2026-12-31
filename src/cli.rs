@@ -180,10 +180,14 @@ enum Parsed {
     Exit(i32),
 }
 
+fn invalid_int_sentence(option: &str, value: &str) -> String {
+    format!("argument {option}: invalid int value: '{value}'")
+}
+
 fn int_option(option: &str, value: &str) -> std::result::Result<i128, String> {
     match parse_int(value) {
         Some(number) => Ok(number),
-        None => Err(format!("argument {option}: invalid int value: '{value}'")),
+        None => Err(invalid_int_sentence(option, value)),
     }
 }
 
@@ -213,7 +217,7 @@ fn parse_ttl_value(value_text: &str) -> std::result::Result<i64, String> {
         Some(_) => Err(format!(
             "argument --ttl: a claim lease ttl must be between 1 and {MAX_TTL_SECONDS} seconds, not '{value_text}'"
         )),
-        None => Err(format!("argument --ttl: invalid int value: '{value_text}'")),
+        None => Err(invalid_int_sentence("--ttl", value_text)),
     }
 }
 
@@ -227,9 +231,7 @@ fn parse_poll_ms_value(value_text: &str) -> std::result::Result<u64, String> {
         Some(_) => Err(format!(
             "argument --poll-ms: poll interval must be between {MIN_POLL_MS} and {MAX_POLL_MS} milliseconds, not '{value_text}'"
         )),
-        None => Err(format!(
-            "argument --poll-ms: invalid int value: '{value_text}'"
-        )),
+        None => Err(invalid_int_sentence("--poll-ms", value_text)),
     }
 }
 
@@ -667,9 +669,7 @@ fn parse_with_env(
                             ))
                         }
                         None => {
-                            return Err(format!(
-                                "argument --wait-for: invalid int value: '{value_text}'"
-                            ))
+                            return Err(invalid_int_sentence("--wait-for", &value_text))
                         }
                     })
                 }

@@ -1647,6 +1647,26 @@ fn an_init_with_a_pool_option_that_is_no_integer_is_refused_by_name() {
         );
         assert!(!stack.exists(), "a refused init leaves no stack behind");
     }
+    // The wait bound assembles the same sentence outside
+    // fn int_option, at the parser's own seat, and the parser
+    // refuses it before any stack stands touched, so this pin
+    // holds that seat to the one wording as well.
+    let base = temp_dir("not-an-integer-wait");
+    let stack = base.join("stack");
+    let (code, _, err) = run_cli(&[
+        "claim",
+        "alpha",
+        "--stack",
+        &stack.to_string_lossy(),
+        "--wait-for",
+        "ten",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("argument --wait-for: invalid int value: 'ten'"),
+        "{err}"
+    );
+    assert!(!stack.exists(), "a refused claim leaves no stack behind");
 }
 
 #[test]
