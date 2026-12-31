@@ -2105,7 +2105,7 @@ fn locked(stack: &Path) -> Result<Locked> {
     }
     Err(Error::plain(format!(
         "the lock file at {} kept being replaced while it was being locked, \
-         so nothing was changed",
+         so the registry was left unchanged",
         lock_path.display()
     )))
 }
@@ -2180,7 +2180,7 @@ fn locked_for_doctor(stack: &Path, mutating: bool) -> Result<Option<Locked>> {
     }
     Err(Error::plain(format!(
         "the lock file at {} kept being replaced while it was being locked, \
-         so nothing was changed",
+         so the registry was left unchanged",
         lock_path.display()
     )))
 }
