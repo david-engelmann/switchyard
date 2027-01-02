@@ -1038,6 +1038,12 @@ fn validate_waits(
                 "a wait carries a score beside a fallback word that is not none, or no score beside the word none",
             ));
         }
+        if model.is_some() == (fallback == "no transport") {
+            return Err(corrupt(
+                path,
+                "a wait carries a model beside the word no transport, or no model beside a word that names a consultation",
+            ));
+        }
         waits.push(Wait {
             agent,
             profile,
@@ -2872,6 +2878,19 @@ pub(crate) fn spawn_with_etxtbsy_retry(command: &mut Command) -> io::Result<std:
     }
 }
 
+/// Drain one of a git child's pipes to its end on its own
+/// thread, answering the receiving end the collected bytes
+/// arrive on.
+fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        let _ = send.send(buf);
+    });
+    recv
+}
+
 fn run_git(
     repo: &Path,
     args: &[&OsStr],
@@ -2898,20 +2917,8 @@ fn run_git(
     let pid = child.id();
     let group_guard = ActiveChildGuard::new(pid);
     let deadline = Instant::now() + timeout;
-    let mut out_pipe = child.stdout.take().unwrap();
-    let (out_send, out_recv) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
-        let _ = out_send.send(buf);
-    });
-    let mut err_pipe = child.stderr.take().unwrap();
-    let (err_send, err_recv) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        let _ = err_send.send(buf);
-    });
+    let out_recv = drain_pipe(child.stdout.take().unwrap());
+    let err_recv = drain_pipe(child.stderr.take().unwrap());
     let status = match await_child(child, timeout, &group_guard) {
         ChildWait::Exited(status) => status,
         ChildWait::TimedOut => {
