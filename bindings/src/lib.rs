@@ -14,10 +14,11 @@
 //! the way a shell caller tells them apart by exit code.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use pyo3::create_exception;
-use pyo3::exceptions::{PyOverflowError, PyTypeError};
+use pyo3::exceptions::{PyKeyboardInterrupt, PyOverflowError, PySystemExit, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList};
 
@@ -424,6 +425,7 @@ fn claim(
             )
         })
         .map_err(to_py_error)?;
+    raise_held(&transport)?;
     finish_waiting_claim(py, &stack, agent, outcome, block, poll_ms)
 }
 
@@ -497,20 +499,38 @@ fn claim_profile(
             )
         })
         .map_err(to_py_error)?;
+    raise_held(&transport)?;
     finish_waiting_claim(py, &stack, agent, outcome, block, poll_ms)
 }
 
 struct CallableTransport {
     callable: Py<PyAny>,
+    held: Mutex<Option<PyErr>>,
+}
+
+impl CallableTransport {
+    fn take_held(&self) -> Option<PyErr> {
+        self.held.lock().ok().and_then(|mut held| held.take())
+    }
 }
 
 impl switchyard_core::JudgeTransport for CallableTransport {
     fn consult(&self, request: &str) -> Result<String, String> {
         Python::attach(|py| {
-            let reply = self
-                .callable
-                .call1(py, (request,))
-                .map_err(|error| format!("the transport callable raised, {error}"))?;
+            let reply = match self.callable.call1(py, (request,)) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    let failure = format!("the transport callable raised, {error}");
+                    if error.is_instance_of::<PyKeyboardInterrupt>(py)
+                        || error.is_instance_of::<PySystemExit>(py)
+                    {
+                        if let Ok(mut held) = self.held.lock() {
+                            *held = Some(error);
+                        }
+                    }
+                    return Err(failure);
+                }
+            };
             reply
                 .extract::<String>(py)
                 .map_err(|_| "the transport callable returned a value that is not text".to_string())
@@ -519,7 +539,19 @@ impl switchyard_core::JudgeTransport for CallableTransport {
 }
 
 fn wrapped_transport(transport: Option<Py<PyAny>>) -> Option<CallableTransport> {
-    transport.map(|callable| CallableTransport { callable })
+    transport.map(|callable| CallableTransport {
+        callable,
+        held: Mutex::new(None),
+    })
+}
+
+fn raise_held(transport: &Option<CallableTransport>) -> PyResult<()> {
+    if let Some(transport) = transport {
+        if let Some(error) = transport.take_held() {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn lent_transport(
@@ -597,6 +629,7 @@ fn claim_routed(
                 )
             })
             .map_err(to_py_error)?;
+        raise_held(&transport)?;
         return finish_waiting_claim(py, &stack, agent, outcome, block, poll_ms);
     }
     let (record, _) = py
@@ -611,6 +644,7 @@ fn claim_routed(
             )
         })
         .map_err(to_py_error)?;
+    raise_held(&transport)?;
     record_dict(py, &record)
 }
 

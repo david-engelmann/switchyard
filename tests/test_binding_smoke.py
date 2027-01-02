@@ -229,6 +229,30 @@ def test_a_routed_claim_with_no_transport_and_with_a_raising_callable(tmp_path):
     assert second["allocated"] == "lean"
 
 
+def test_a_routed_claim_reraises_a_callable_keyboard_interrupt(tmp_path):
+    stack = str(tmp_path / "stack")
+    switchyard.init(stack)
+
+    def interrupted(request):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        switchyard.claim_routed(
+            stack, "alpha", "Run one server.", "lean", transport=interrupted
+        )
+
+
+def test_a_routed_claim_reraises_a_callable_system_exit(tmp_path):
+    stack = str(tmp_path / "stack")
+    switchyard.init(stack)
+
+    def exiting(request):
+        raise SystemExit(3)
+
+    with pytest.raises(SystemExit):
+        switchyard.claim_routed(stack, "alpha", "Run one server.", "lean", transport=exiting)
+
+
 def _score_body(choice, confidence):
     import json
 
