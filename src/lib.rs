@@ -9364,6 +9364,9 @@ pub enum ClaimOutcome {
 
 /// Allocate a plain claim that waits where its draw does not
 /// stand free, under the waiting envelope of obligation SY-19.
+/// The transport answers the scoring question of obligation
+/// SY-20 where the claim waits and is consulted for nothing
+/// where the claim allocates.
 pub fn claim_waiting(
     stack: &Path,
     agent: &str,
@@ -9443,7 +9446,10 @@ fn claim_waiting_with(
 }
 
 /// Allocate a claim under a named declared profile that waits
-/// where its draw does not stand free.
+/// where its draw does not stand free. The transport answers
+/// the scoring question of obligation SY-20 where the claim
+/// waits and is consulted for nothing where the claim
+/// allocates.
 pub fn claim_profile_waiting(
     stack: &Path,
     agent: &str,
