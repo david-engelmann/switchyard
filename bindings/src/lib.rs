@@ -11,7 +11,9 @@
 //! command line prints, under a subclass of SwitchyardError picked
 //! by the exit class of the refusal, so a Python caller can tell a
 //! validation failure from a plain refusal from a corrupt registry
-//! the way a shell caller tells them apart by exit code.
+//! by the subclass it catches, where a shell caller tells the
+//! plain refusals from the named classes by exit code and the named
+//! classes apart by the message text alone.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
